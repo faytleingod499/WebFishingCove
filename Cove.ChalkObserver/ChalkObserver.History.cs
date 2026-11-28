@@ -6,6 +6,7 @@ using Cove.Server;
 using Cove.Server.Actor;
 using Cove.Server.Chalk;
 using Cove.Server.Plugins;
+using Steamworks;
 
 /// <summary>
 /// The chalk history: a log of every change made to the canvases (who, when, where, old colour, new colour) kept for
@@ -80,6 +81,16 @@ public partial class ChalkObserver
     private volatile int historyHours = DefaultHistoryHours;
     private volatile int historyMaxEntries = DefaultHistoryMaxEntries;
 
+    // admins with the Wolfpark HUD's "Recent changes" list open: admin -> how many seconds back they look
+    private readonly Dictionary<ulong, uint> changeViews = new();
+    private readonly Dictionary<ulong, string> publishedChanges = new();
+    private ulong publishedChangesLobby;
+    private volatile bool changesDirty;
+    private long nextChangesTick;
+    private const int MaxChangeRows = 30;
+    // Steam keeps only so much lobby data in total (the other HUD lists share it), so this list is cut here, oldest rows first
+    private const int MaxChangesChars = 1500;
+
     private string historyPath = "";
     private string historyNamesPath = "";
 
@@ -125,6 +136,8 @@ public partial class ChalkObserver
 
         ParentServer.UnregisterCommand("chalkhistory");
         ParentServer.UnregisterCommand("chalkrollback");
+        ParentServer.UnregisterCommand("chalkchanges");
+        ClearChangesLobbyData();
 
         try
         {
@@ -144,6 +157,7 @@ public partial class ChalkObserver
             return;
 
         DrainPending();
+        PublishChanges();
 
         long now = Environment.TickCount64;
 
@@ -537,6 +551,224 @@ public partial class ChalkObserver
         );
         SetCommandDescription("chalkrollback", "Puts one player's chalk back: <player|steamid|server> <time|all> [canvas] [check]");
         SetCommandAccess("chalkrollback", CommandAccess.Admin);
+
+        // used quietly by the Wolfpark HUD's Chalk menu
+        RegisterCommand(
+            command: "chalkchanges",
+            aliases: [],
+            callback: (player, args) => RunSafe("!chalkchanges", player, () => RunChanges(player, args))
+        );
+        SetCommandDescription("chalkchanges", "Used by the Wolfpark HUD: lists the recent chalk changes for the Chalk menu");
+        SetCommandAccess("chalkchanges", CommandAccess.Admin);
+    }
+
+    // ---- the Wolfpark HUD ----
+
+    // The HUD's "Recent changes" list (admins only) asks with the hidden command  !chalkchanges <time>  and
+    // stops with  !chalkchanges off. While it is open the server publishes, for that admin only:
+    //   wp_cx<admin> = id~name~changes~c0,c1,c2,c3~minutesAgo;...   (most recent first, id 0 = the server itself)
+    // The HUD then uses !chalkrollback, so every check there still applies.
+    private void RunChanges(WFPlayer admin, string[] args)
+    {
+        ulong id = admin.SteamId.m_SteamID;
+
+        if (args.Length > 0 && args[0].Equals("off", StringComparison.OrdinalIgnoreCase))
+        {
+            lock (historyLock)
+                changeViews.Remove(id);
+        }
+        else
+        {
+            uint seconds = 3600;
+            if (args.Length > 0 && !TryReadTime(args[0], out seconds))
+                return;
+
+            lock (historyLock)
+                changeViews[id] = seconds;
+        }
+
+        changesDirty = true;
+    }
+
+    private string ChangesText(uint seconds)
+    {
+        DrainPending();
+
+        uint now = NowUnix();
+        uint cutoff = now - seconds;
+        var rows = new Dictionary<ulong, (int Total, int[] PerCanvas, uint Last)>();
+
+        lock (historyLock)
+        {
+            foreach (HistoryEntry e in history)
+            {
+                if (e.Time < cutoff)
+                    continue;
+
+                if (!rows.TryGetValue(e.Actor, out var row))
+                    row = (0, new int[CanvasCount], 0);
+                row.Total++;
+                row.PerCanvas[e.Canvas]++;
+                row.Last = Math.Max(row.Last, e.Time);
+                rows[e.Actor] = row;
+            }
+        }
+
+        var parts = new List<string>();
+        int length = 0;
+        foreach (var pair in rows.OrderByDescending(r => r.Value.Last).Take(MaxChangeRows))
+        {
+            string name;
+            if (pair.Key == 0)
+            {
+                name = "Server";
+            }
+            else
+            {
+                lock (historyLock)
+                    name = historyNames.TryGetValue(pair.Key, out string? known) ? known : pair.Key.ToString();
+            }
+
+            name = name.Replace('~', ' ').Replace(';', ' ').Replace(',', ' ');
+            if (name.Length > 24)
+                name = name.Substring(0, 24);
+
+            string part = $"{pair.Key}~{name}~{pair.Value.Total}~{string.Join(",", pair.Value.PerCanvas)}~{(now - pair.Value.Last) / 60}";
+            if (parts.Count > 0 && length + part.Length + 1 > MaxChangesChars)
+                break;
+            length += part.Length + 1;
+            parts.Add(part);
+        }
+
+        return string.Join(";", parts);
+    }
+
+    private void PublishChanges()
+    {
+        long tick = Environment.TickCount64;
+        if (!changesDirty && tick < nextChangesTick)
+            return;
+        changesDirty = false;
+        nextChangesTick = tick + 3000;
+
+        try
+        {
+            CSteamID lobby = ParentServer.SteamLobby;
+            if (!lobby.IsValid())
+                return;
+
+            if (publishedChangesLobby != lobby.m_SteamID)
+            {
+                publishedChanges.Clear();
+                publishedChangesLobby = lobby.m_SteamID;
+            }
+
+            Dictionary<ulong, uint> views;
+            lock (historyLock)
+                views = new Dictionary<ulong, uint>(changeViews);
+
+            var wanted = new Dictionary<ulong, string>();
+            if (views.Count > 0)
+            {
+                // an admin who left (or lost their admin rights) no longer has a list open
+                var online = GetAllPlayers().Where(p => IsPlayerAdmin(p)).Select(p => p.SteamId.m_SteamID).ToHashSet();
+                foreach (ulong gone in views.Keys.Where(id => !online.Contains(id)).ToList())
+                {
+                    views.Remove(gone);
+                    lock (historyLock)
+                        changeViews.Remove(gone);
+                }
+
+                // one summary per time window, admins who look at the same window share it
+                var perWindow = new Dictionary<uint, string>();
+                foreach (var view in views)
+                {
+                    if (!perWindow.TryGetValue(view.Value, out string? text))
+                        perWindow[view.Value] = text = ChangesText(view.Value);
+                    wanted[view.Key] = text;
+                }
+            }
+
+            bool failed = false;
+            foreach (var pair in wanted)
+            {
+                if (publishedChanges.TryGetValue(pair.Key, out string? old) && old == pair.Value && SteamLobbyHas(lobby, "wp_cx" + pair.Key, pair.Value))
+                    continue;
+                if (PutSteamLobby(lobby, "wp_cx" + pair.Key, pair.Value))
+                    publishedChanges[pair.Key] = pair.Value;
+                else
+                    failed = true;
+            }
+
+            foreach (ulong gone in publishedChanges.Keys.Where(id => !wanted.ContainsKey(id)).ToList())
+            {
+                if (PutSteamLobby(lobby, "wp_cx" + gone, ""))
+                    publishedChanges.Remove(gone);
+                else
+                    failed = true;
+            }
+
+            if (failed)
+            {
+                nextChangesTick = Environment.TickCount64 + 3000;
+                if (Environment.TickCount64 - lastChangesFailLogTick > 60_000)
+                {
+                    lastChangesFailLogTick = Environment.TickCount64;
+                    Log("Steam did not keep the chalk changes list for the HUD, trying again soon. The lobby data may be full.");
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Log($"Could not update the HUD chalk changes: {e.Message}");
+        }
+    }
+
+    private long lastChangesFailLogTick;
+
+    // Steam drops a write that does not fit without any error, so every write is read back
+    private static bool PutSteamLobby(CSteamID lobby, string key, string value)
+    {
+        try
+        {
+            return SteamMatchmaking.SetLobbyData(lobby, key, value) && SteamMatchmaking.GetLobbyData(lobby, key) == value;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static bool SteamLobbyHas(CSteamID lobby, string key, string value)
+    {
+        try
+        {
+            return SteamMatchmaking.GetLobbyData(lobby, key) == value;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private void ClearChangesLobbyData()
+    {
+        try
+        {
+            CSteamID lobby = ParentServer.SteamLobby;
+            if (lobby.IsValid() && publishedChangesLobby == lobby.m_SteamID)
+            {
+                foreach (ulong id in publishedChanges.Keys)
+                    SteamMatchmaking.SetLobbyData(lobby, "wp_cx" + id, "");
+            }
+        }
+        catch (Exception e)
+        {
+            Log($"Could not clear the HUD chalk changes: {e.Message}");
+        }
+
+        publishedChanges.Clear();
+        publishedChangesLobby = 0;
     }
 
     private void RunSafe(string name, WFPlayer player, Action run)

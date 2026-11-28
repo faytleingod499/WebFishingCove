@@ -806,7 +806,7 @@ namespace Cove.Server
             if (message == null || !message.StartsWith("!"))
                 return false;
             string word = message.Split(' ')[0].Substring(1).ToLowerInvariant();
-            return word is "wphud" or "catchcoins" or "banlist";
+            return word is "wphud" or "catchcoins" or "banlist" or "chalkchanges";
         }
 
         void OnPlayerChat(
