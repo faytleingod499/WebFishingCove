@@ -652,6 +652,7 @@ public class Feed : CovePlugin
     // (a player who joined late then had no admin buttons until the plugins were reloaded). So every write is
     // read back, only counted as published when it really is there, and tried again a few seconds later if not.
     private bool hudWriteFailed;
+    private long nextSweepTick;
     private long lastWriteFailLogTick;
 
     private bool PutLobby(CSteamID lobby, string key, string value)
@@ -701,6 +702,30 @@ public class Feed : CovePlugin
         {
             return $"could not read the lobby data: {ex.Message}";
         }
+    }
+
+    // Keys left behind in the lobby data (a plugin reload or crash forgets what it wrote). Steam keeps only about 8 KB of
+    // lobby data in total, so ghosts of old players eventually fill it and new writes are dropped. Deletes every
+    // <prefix><SteamID> key whose ID is not in keep. Returns how many were removed.
+    private static int RemoveStaleKeys(CSteamID lobby, string prefix, ICollection<ulong> keep)
+    {
+        var stale = new List<string>();
+        int count = SteamMatchmaking.GetLobbyDataCount(lobby);
+        for (int i = 0; i < count; i++)
+        {
+            if (!SteamMatchmaking.GetLobbyDataByIndex(lobby, i, out string key, 256, out string _, 16))
+                continue;
+            if (!key.StartsWith(prefix, StringComparison.Ordinal))
+                continue;
+            string rest = key.Substring(prefix.Length);
+            if (rest.Length == 0 || !rest.All(char.IsDigit) || !ulong.TryParse(rest, out ulong id))
+                continue;
+            if (!keep.Contains(id))
+                stale.Add(key);
+        }
+        foreach (string key in stale)
+            SteamMatchmaking.SetLobbyData(lobby, key, "");
+        return stale.Count;
     }
 
     // true when the value is still what we wrote (Steam can lose data)
@@ -810,7 +835,11 @@ public class Feed : CovePlugin
             lock (sync)
             {
                 foreach (var grant in buffGrants)
-                    wantedBuffs[grant.Key] = $"{grant.Value.Seq},{grant.Value.Drink}";
+                {
+                    // a buff of somebody who is not here is of no use (the HUD never applies the first value it sees)
+                    if (wanted.ContainsKey(grant.Key))
+                        wantedBuffs[grant.Key] = $"{grant.Value.Seq},{grant.Value.Drink}";
+                }
             }
             foreach (var pair in wantedBuffs)
             {
@@ -823,6 +852,20 @@ public class Feed : CovePlugin
             {
                 if (PutLobby(lobby, "wp_b" + gone, ""))
                     publishedBuffs.Remove(gone);
+            }
+
+            // sweep out keys of players that are no longer here: now and then, and soon after a write was refused
+            long sweepNow = Environment.TickCount64;
+            if (hudWriteFailed || sweepNow >= nextSweepTick)
+            {
+                nextSweepTick = sweepNow + (hudWriteFailed ? 10_000 : 300_000);
+                int removed = RemoveStaleKeys(lobby, "wp_p", wanted.Keys) + RemoveStaleKeys(lobby, "wp_b", wantedBuffs.Keys);
+                if (removed > 0)
+                {
+                    Log($"Removed {removed} old HUD key(s) of players who are gone from the lobby data.");
+                    foreach (ulong stale in published.Keys.Where(k => !wanted.ContainsKey(k)).ToList())
+                        published.Remove(stale);
+                }
             }
 
             if (hudWriteFailed)

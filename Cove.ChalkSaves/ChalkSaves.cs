@@ -186,6 +186,7 @@ public class ChalkSaves : CovePlugin
     // Steam keeps only so much lobby data in total and drops a write that does not fit without any error. So every
     // write is read back, only counted as published when it is really there, and tried again a few seconds later.
     private static bool lobbyWriteFailed;
+    private static long nextSweepTick;
     private static long lastWriteFailLogTick;
 
     private static bool PutLobby(CSteamID lobby, string key, string value)
@@ -227,6 +228,30 @@ public class ChalkSaves : CovePlugin
         {
             return $"could not read the lobby data: {ex.Message}";
         }
+    }
+
+    // Keys left behind in the lobby data (a plugin reload or crash forgets what it wrote). Steam keeps only about 8 KB of
+    // lobby data in total, so ghosts of old players eventually fill it and new writes are dropped. Deletes every
+    // <prefix><SteamID> key whose ID is not in keep. Returns how many were removed.
+    private static int RemoveStaleKeys(CSteamID lobby, string prefix, ICollection<ulong> keep)
+    {
+        var stale = new List<string>();
+        int count = SteamMatchmaking.GetLobbyDataCount(lobby);
+        for (int i = 0; i < count; i++)
+        {
+            if (!SteamMatchmaking.GetLobbyDataByIndex(lobby, i, out string key, 256, out string _, 16))
+                continue;
+            if (!key.StartsWith(prefix, StringComparison.Ordinal))
+                continue;
+            string rest = key.Substring(prefix.Length);
+            if (rest.Length == 0 || !rest.All(char.IsDigit) || !ulong.TryParse(rest, out ulong id))
+                continue;
+            if (!keep.Contains(id))
+                stale.Add(key);
+        }
+        foreach (string key in stale)
+            SteamMatchmaking.SetLobbyData(lobby, key, "");
+        return stale.Count;
     }
 
     private static bool StillThere(CSteamID lobby, string key, string value)
@@ -339,6 +364,27 @@ public class ChalkSaves : CovePlugin
             }
             Publish(lobby, "wp_ca", ownersFor, publishedOwners);
             Publish(lobby, "wp_cb", browseFor, publishedBrowse);
+
+            // sweep out keys of players that are no longer here: now and then, and soon after a write was refused
+            long sweepNow = Environment.TickCount64;
+            if (lobbyWriteFailed || sweepNow >= nextSweepTick)
+            {
+                nextSweepTick = sweepNow + (lobbyWriteFailed ? 10_000 : 300_000);
+                int removed = RemoveStaleKeys(lobby, "wp_cs", lists.Keys) + RemoveStaleKeys(lobby, "wp_co", offerTexts.Keys)
+                    + RemoveStaleKeys(lobby, "wp_ca", ownersFor.Keys) + RemoveStaleKeys(lobby, "wp_cb", browseFor.Keys);
+                if (removed > 0)
+                {
+                    Log($"Removed {removed} old HUD key(s) of players who are gone from the lobby data.");
+                    foreach (ulong stale in publishedLists.Keys.Where(k => !lists.ContainsKey(k)).ToList())
+                        publishedLists.Remove(stale);
+                    foreach (ulong stale in publishedOffers.Keys.Where(k => !offerTexts.ContainsKey(k)).ToList())
+                        publishedOffers.Remove(stale);
+                    foreach (ulong stale in publishedOwners.Keys.Where(k => !ownersFor.ContainsKey(k)).ToList())
+                        publishedOwners.Remove(stale);
+                    foreach (ulong stale in publishedBrowse.Keys.Where(k => !browseFor.ContainsKey(k)).ToList())
+                        publishedBrowse.Remove(stale);
+                }
+            }
 
             if (lobbyWriteFailed)
             {
