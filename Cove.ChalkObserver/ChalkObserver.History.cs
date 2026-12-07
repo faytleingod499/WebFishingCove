@@ -702,7 +702,7 @@ public partial class ChalkObserver
 
             foreach (ulong gone in publishedChanges.Keys.Where(id => !wanted.ContainsKey(id)).ToList())
             {
-                if (PutSteamLobby(lobby, "wp_cx" + gone, ""))
+                if (DeleteSteamLobby(lobby, "wp_cx" + gone))
                     publishedChanges.Remove(gone);
                 else
                     failed = true;
@@ -725,6 +725,20 @@ public partial class ChalkObserver
     }
 
     private long lastChangesFailLogTick;
+
+    // an empty value does not remove a key in Steam's lobby data (it keeps counting against the ~8 KB): delete it for real
+    private static bool DeleteSteamLobby(CSteamID lobby, string key)
+    {
+        try
+        {
+            SteamMatchmaking.DeleteLobbyData(lobby, key);
+            return SteamMatchmaking.GetLobbyData(lobby, key).Length == 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 
     // Steam drops a write that does not fit without any error, so every write is read back
     private static bool PutSteamLobby(CSteamID lobby, string key, string value)
@@ -759,7 +773,7 @@ public partial class ChalkObserver
             if (lobby.IsValid() && publishedChangesLobby == lobby.m_SteamID)
             {
                 foreach (ulong id in publishedChanges.Keys)
-                    SteamMatchmaking.SetLobbyData(lobby, "wp_cx" + id, "");
+                    DeleteSteamLobby(lobby, "wp_cx" + id);
             }
         }
         catch (Exception e)

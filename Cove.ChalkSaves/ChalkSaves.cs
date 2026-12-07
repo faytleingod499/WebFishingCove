@@ -187,6 +187,7 @@ public class ChalkSaves : CovePlugin
     // write is read back, only counted as published when it is really there, and tried again a few seconds later.
     private static bool lobbyWriteFailed;
     private static long nextSweepTick;
+    private static long lastSweepTick;
     private static long lastWriteFailLogTick;
 
     private static bool PutLobby(CSteamID lobby, string key, string value)
@@ -230,9 +231,25 @@ public class ChalkSaves : CovePlugin
         }
     }
 
+    // Writing an empty value does NOT remove a key: Steam keeps it (and it keeps counting against the ~8 KB of lobby data),
+    // so the sweep found and "removed" the same keys again and again. DeleteLobbyData really removes it.
+    private static bool DeleteLobby(CSteamID lobby, string key)
+    {
+        try
+        {
+            SteamMatchmaking.DeleteLobbyData(lobby, key);
+            return SteamMatchmaking.GetLobbyData(lobby, key).Length == 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     // Keys left behind in the lobby data (a plugin reload or crash forgets what it wrote). Steam keeps only about 8 KB of
     // lobby data in total, so ghosts of old players eventually fill it and new writes are dropped. Deletes every
     // <prefix><SteamID> key whose ID is not in keep. Returns how many were removed.
+
     private static int RemoveStaleKeys(CSteamID lobby, string prefix, ICollection<ulong> keep)
     {
         var stale = new List<string>();
@@ -249,9 +266,13 @@ public class ChalkSaves : CovePlugin
             if (!keep.Contains(id))
                 stale.Add(key);
         }
+        int deleted = 0;
         foreach (string key in stale)
-            SteamMatchmaking.SetLobbyData(lobby, key, "");
-        return stale.Count;
+        {
+            if (DeleteLobby(lobby, key))
+                deleted++;
+        }
+        return deleted;
     }
 
     private static bool StillThere(CSteamID lobby, string key, string value)
@@ -367,9 +388,10 @@ public class ChalkSaves : CovePlugin
 
             // sweep out keys of players that are no longer here: now and then, and soon after a write was refused
             long sweepNow = Environment.TickCount64;
-            if (lobbyWriteFailed || sweepNow >= nextSweepTick)
+            if (sweepNow >= nextSweepTick || (lobbyWriteFailed && sweepNow - lastSweepTick >= 10_000))
             {
-                nextSweepTick = sweepNow + (lobbyWriteFailed ? 10_000 : 300_000);
+                lastSweepTick = sweepNow;
+                nextSweepTick = sweepNow + 300_000;
                 int removed = RemoveStaleKeys(lobby, "wp_cs", lists.Keys) + RemoveStaleKeys(lobby, "wp_co", offerTexts.Keys)
                     + RemoveStaleKeys(lobby, "wp_ca", ownersFor.Keys) + RemoveStaleKeys(lobby, "wp_cb", browseFor.Keys);
                 if (removed > 0)
@@ -416,7 +438,7 @@ public class ChalkSaves : CovePlugin
         // players who left, so the lobby data does not grow forever
         foreach (ulong gone in published.Keys.Where(id => !wanted.ContainsKey(id)).ToList())
         {
-            if (PutLobby(lobby, prefix + gone, ""))
+            if (DeleteLobby(lobby, prefix + gone))
                 published.Remove(gone);
         }
     }
@@ -428,15 +450,15 @@ public class ChalkSaves : CovePlugin
             CSteamID lobby = ParentServer.SteamLobby;
             if (lobby.IsValid() && publishedLobby == lobby.m_SteamID)
             {
-                SteamMatchmaking.SetLobbyData(lobby, "wp_chalk", "");
+                DeleteLobby(lobby, "wp_chalk");
                 foreach (ulong id in publishedLists.Keys)
-                    SteamMatchmaking.SetLobbyData(lobby, "wp_cs" + id, "");
+                    DeleteLobby(lobby, "wp_cs" + id);
                 foreach (ulong id in publishedOffers.Keys)
-                    SteamMatchmaking.SetLobbyData(lobby, "wp_co" + id, "");
+                    DeleteLobby(lobby, "wp_co" + id);
                 foreach (ulong id in publishedOwners.Keys)
-                    SteamMatchmaking.SetLobbyData(lobby, "wp_ca" + id, "");
+                    DeleteLobby(lobby, "wp_ca" + id);
                 foreach (ulong id in publishedBrowse.Keys)
-                    SteamMatchmaking.SetLobbyData(lobby, "wp_cb" + id, "");
+                    DeleteLobby(lobby, "wp_cb" + id);
             }
         }
         catch (Exception e)

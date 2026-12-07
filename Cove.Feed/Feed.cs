@@ -653,6 +653,7 @@ public class Feed : CovePlugin
     // read back, only counted as published when it really is there, and tried again a few seconds later if not.
     private bool hudWriteFailed;
     private long nextSweepTick;
+    private long lastSweepTick;
     private long lastWriteFailLogTick;
 
     private bool PutLobby(CSteamID lobby, string key, string value)
@@ -723,9 +724,29 @@ public class Feed : CovePlugin
             if (!keep.Contains(id))
                 stale.Add(key);
         }
+        int deleted = 0;
         foreach (string key in stale)
-            SteamMatchmaking.SetLobbyData(lobby, key, "");
-        return stale.Count;
+        {
+            if (DeleteLobby(lobby, key))
+                deleted++;
+        }
+        return deleted;
+    }
+
+
+    // Writing an empty value does NOT remove a key: Steam keeps it (and it keeps counting against the ~8 KB of lobby data),
+    // so the sweep found and "removed" the same keys again and again. DeleteLobbyData really removes it.
+    private static bool DeleteLobby(CSteamID lobby, string key)
+    {
+        try
+        {
+            SteamMatchmaking.DeleteLobbyData(lobby, key);
+            return SteamMatchmaking.GetLobbyData(lobby, key).Length == 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     // true when the value is still what we wrote (Steam can lose data)
@@ -825,7 +846,7 @@ public class Feed : CovePlugin
             // players who left, so the lobby data does not grow forever
             foreach (ulong gone in published.Keys.Where(id => !wanted.ContainsKey(id)).ToList())
             {
-                if (PutLobby(lobby, "wp_p" + gone, ""))
+                if (DeleteLobby(lobby, "wp_p" + gone))
                     published.Remove(gone);
             }
 
@@ -850,15 +871,16 @@ public class Feed : CovePlugin
             }
             foreach (ulong gone in publishedBuffs.Keys.Where(id => !wantedBuffs.ContainsKey(id)).ToList())
             {
-                if (PutLobby(lobby, "wp_b" + gone, ""))
+                if (DeleteLobby(lobby, "wp_b" + gone))
                     publishedBuffs.Remove(gone);
             }
 
             // sweep out keys of players that are no longer here: now and then, and soon after a write was refused
             long sweepNow = Environment.TickCount64;
-            if (hudWriteFailed || sweepNow >= nextSweepTick)
+            if (sweepNow >= nextSweepTick || (hudWriteFailed && sweepNow - lastSweepTick >= 10_000))
             {
-                nextSweepTick = sweepNow + (hudWriteFailed ? 10_000 : 300_000);
+                lastSweepTick = sweepNow;
+                nextSweepTick = sweepNow + 300_000;
                 int removed = RemoveStaleKeys(lobby, "wp_p", wanted.Keys) + RemoveStaleKeys(lobby, "wp_b", wantedBuffs.Keys);
                 if (removed > 0)
                 {
@@ -888,19 +910,19 @@ public class Feed : CovePlugin
             CSteamID lobby = ParentServer.SteamLobby;
             if (lobby.IsValid() && publishedLobby == lobby.m_SteamID)
             {
-                SteamMatchmaking.SetLobbyData(lobby, "wp_hud", "");
-                SteamMatchmaking.SetLobbyData(lobby, "wp_buffs", "");
-                SteamMatchmaking.SetLobbyData(lobby, "wp_shop", "");
-                SteamMatchmaking.SetLobbyData(lobby, "wp_gamble", "");
-                SteamMatchmaking.SetLobbyData(lobby, "wp_feed_cd", "");
-                SteamMatchmaking.SetLobbyData(lobby, "wp_title", "");
-                SteamMatchmaking.SetLobbyData(lobby, "wp_title_color", "");
-                SteamMatchmaking.SetLobbyData(lobby, "wp_chat_color", "");
-                SteamMatchmaking.SetLobbyData(lobby, "wp_admins", "");
+                DeleteLobby(lobby, "wp_hud");
+                DeleteLobby(lobby, "wp_buffs");
+                DeleteLobby(lobby, "wp_shop");
+                DeleteLobby(lobby, "wp_gamble");
+                DeleteLobby(lobby, "wp_feed_cd");
+                DeleteLobby(lobby, "wp_title");
+                DeleteLobby(lobby, "wp_title_color");
+                DeleteLobby(lobby, "wp_chat_color");
+                DeleteLobby(lobby, "wp_admins");
                 foreach (ulong id in published.Keys)
-                    SteamMatchmaking.SetLobbyData(lobby, "wp_p" + id, "");
+                    DeleteLobby(lobby, "wp_p" + id);
                 foreach (ulong id in publishedBuffs.Keys)
-                    SteamMatchmaking.SetLobbyData(lobby, "wp_b" + id, "");
+                    DeleteLobby(lobby, "wp_b" + id);
             }
         }
         catch (Exception e)
