@@ -1005,6 +1005,13 @@ public class Feed : CovePlugin
             return;
         }
 
+        // rain = false in server.cfg: no rain clouds at all, so don't sell one (nothing is charged)
+        if (item.Action == "raincloud" && !ParentServer.rainEnabled)
+        {
+            SendPlayerChatMessage(player, "Rain is turned off on this server, so the rain cloud can't be bought right now.");
+            return;
+        }
+
         ulong pid = player.SteamId.m_SteamID;
         int coins;
         bool isBuff = IsBuff(item);

@@ -35,7 +35,8 @@ jobs:
           echo "Cove: $([ $code = 0 ] && echo ok || echo FAILED)" >> $out
           grep -E " error " log.txt | sort -u | head -40 >> $out
           [ $code = 0 ] || status=1
-          plugins=$(grep -oP 'for %%P in \(\K[^)]*' build-all.bat)
+          # build-all.bat's plugins, plus ChatCommands (not in build-all.bat, but some servers still run it)
+          plugins="$(grep -oP 'for %%P in \(\K[^)]*' build-all.bat) ChatCommands"
           for p in $plugins; do
             dotnet build Cove.$p -c Release -o build/$p -nologo -clp:NoSummary > log.txt 2>&1
             code=$?

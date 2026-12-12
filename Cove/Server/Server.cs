@@ -152,119 +152,9 @@ namespace Cove.Server
 
             Log("Reading server.cfg");
 
-            Dictionary<string, string> config = ConfigReader.ReadConfig("server.cfg");
-            foreach (string key in config.Keys)
-            {
-                switch (key)
-                {
-                    case "serverName":
-                        ServerName = config[key];
-                        break;
-
-                    case "maxPlayers":
-                        if (int.TryParse(config[key], out int parsedMax) && parsedMax > 0)
-                            MaxPlayers = parsedMax;
-                        else
-                            Log($"\"{config[key]}\" is not a valid maxPlayers value, using {MaxPlayers}.");
-                        break;
-
-                    case "chalkCanvasSize":
-                        if (int.TryParse(config[key], out int parsedChalkSize) && parsedChalkSize >= 0)
-                            Chalk.ChalkCanvas.CanvasSize = parsedChalkSize;
-                        else
-                            Log($"\"{config[key]}\" is not a valid chalkCanvasSize value, using {Chalk.ChalkCanvas.CanvasSize}.");
-                        break;
-
-                    case "code":
-                        LobbyCode = config[key].ToUpper();
-                        break;
-
-                    case "rainSpawnMultiplyer":
-                        // invariant culture so "1.5" works on machines that use a decimal comma
-                        if (float.TryParse(config[key], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float parsedRain))
-                            rainMultiplyer = parsedRain;
-                        else
-                            Log($"\"{config[key]}\" is not a valid rainSpawnMultiplyer value, using {rainMultiplyer}.");
-                        break;
-
-                    case "codeOnly":
-                        codeOnly = getBoolFromString(config[key]);
-                        break;
-
-                    case "gameVersion":
-                        WebFishingGameVersion = config[key];
-                        break;
-
-                    case "ageRestricted":
-                        ageRestricted = getBoolFromString(config[key]);
-                        break;
-
-                    case "pluginsEnabled":
-                        arePluginsEnabled = getBoolFromString(config[key]);
-                        break;
-
-                    case "joinMessage":
-                        joinMessage = config[key].Replace("\\n", "\n");
-                        break;
-
-                    case "spawnMeteor":
-                        shouldSpawnMeteor = getBoolFromString(config[key]);
-                        break;
-
-                    case "spawnMetal":
-                        shouldSpawnMetal = getBoolFromString(config[key]);
-                        break;
-
-                    case "spawnPortal":
-                        shouldSpawnPortal = getBoolFromString(config[key]);
-                        break;
-
-                    case "showErrors":
-                        showErrorMessages = getBoolFromString(config[key]);
-                        break;
-
-                    case "friendsOnly":
-                        friendsOnly = getBoolFromString(config[key]);
-                        break;
-
-                    case "hideJoinMessage":
-                        displayJoinMessage = !getBoolFromString(config[key]);
-                        break;
-
-                    case "showBotRejoins":
-                        showBotRejoins = getBoolFromString(config[key]);
-                        break;
-
-                    case "tags":
-                        var tags = config[key].Split(',');
-                        // remove trailing whitespace from the tags
-                        for (int i = 0; i < tags.Length; i++)
-                        {
-                            tags[i] = tags[i].Trim().ToLower();
-                        }
-                        WantedTags = tags.ToList();
-                        break;
-
-                    case "skibidi":
-                        Log("Dop dop dop, yes yes");
-                        break;
-
-                    case "maskMaxPlayers":
-                        maskMaxPlayers = getBoolFromString(config[key]);
-                        break;
-
-                    case "playersCanSpawnCanvas":
-                        playersCanSpawnCanvas = getBoolFromString(config[key]);
-                        break;
-
-                    default:
-                        Log($"\"{key}\" is not a supported config option!");
-                        continue;
-                }
-
-                Log($"Set \"{key}\" to \"{config[key]}\"");
-
-            }
+            // the settings, and from now on every change to server.cfg (Server.Config.cs)
+            LoadConfigAtStart();
+            StartConfigWatch();
 
             Log("Server setup based on config!");
 
@@ -358,14 +248,7 @@ namespace Cove.Server
 
                 SteamMatchmaking.SetLobbyData(SteamLobby, "server_browser_value", "0");
 
-                string[] LOBBY_TAGS = ["talkative", "quiet", "grinding", "chill", "silly", "hardcore", "mature", "modded"];
-                for (int i = 0; i < LOBBY_TAGS.Length; i++)
-                {
-                    bool wantedTag = WantedTags.Contains(LOBBY_TAGS[i]);
-                    SteamMatchmaking.SetLobbyData(SteamLobby, $"tag_{LOBBY_TAGS[i]}", wantedTag ? "1" : "0");
-                    if (wantedTag)
-                        Log($"Added tag: {LOBBY_TAGS[i]}");
-                }
+                ApplyLobbyTags(true);
 
                 ulong epoch = (ulong)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
                 SteamMatchmaking.SetLobbyData(SteamLobby, "timestamp", epoch.ToString());

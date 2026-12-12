@@ -141,7 +141,11 @@ namespace Cove.Server.HostedServices
                         type = "meteor";
                 }
 
-                if (ran.NextSingle() < rainChance && ran.NextSingle() < .12f)
+                if (!server.rainEnabled)
+                {
+                    rainChance = 0; // rain off in server.cfg: no clouds, and no built-up chance waiting for when it's back on
+                }
+                else if (ran.NextSingle() < rainChance && ran.NextSingle() < .12f)
                 {
                     type = "rain";
                     rainChance = 0;

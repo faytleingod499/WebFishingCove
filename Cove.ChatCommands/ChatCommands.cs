@@ -91,6 +91,11 @@ public class ChatCommands : CovePlugin
             switch (actorType)
             {
                 case "rain":
+                    if (!Server.rainEnabled)
+                    {
+                        SendPlayerChatMessage(player, "Rain is turned off in server.cfg (rain = false).");
+                        return;
+                    }
                     Server.spawnRainCloud();
                     spawned = true;
                     break;
