@@ -10,7 +10,7 @@ if errorlevel 1 goto failed
 rem Each plugin is built into its own folder under "build" and only the plugin's own dll is copied to dist\plugins.
 rem (Building straight into dist\plugins also put a second copy of the server and its libraries there.)
 if not exist dist\plugins mkdir dist\plugins
-for %%P in (AutoMessages ChalkObserver ChalkPersist ChalkSaves ChatTriggers Feed Greetings ClearChalk DiscordBridge) do (
+for %%P in (AutoMessages ChalkObserver ChalkPersist ChalkSaves ChatTriggers Feed Greetings ClearChalk DiscordBridge MapThemes) do (
     dotnet build Cove.%%P -c Release -o build\%%P
     if errorlevel 1 goto failed
     copy /y build\%%P\Cove.%%P.dll dist\plugins\ >nul

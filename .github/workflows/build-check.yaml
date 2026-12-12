@@ -1,0 +1,60 @@
+name: Build check (all-plugins)
+
+# Builds the server and every plugin the way build-all.bat does, and writes the result (pass/fail and the compiler's
+# errors) to the file build-check.txt on the "build-check" branch, so the result can be read without opening Actions.
+on:
+  push:
+    branches:
+      - all-plugins
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build server and plugins
+        id: build
+        shell: bash
+        run: |
+          set +e
+          out=build-check.txt
+          echo "commit ${GITHUB_SHA}" > $out
+          echo "date $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $out
+          status=0
+          dotnet build Cove/Cove.csproj -c Release -o build/Cove -nologo -clp:NoSummary > log.txt 2>&1
+          code=$?
+          echo "Cove: $([ $code = 0 ] && echo ok || echo FAILED)" >> $out
+          grep -E " error " log.txt | sort -u | head -40 >> $out
+          [ $code = 0 ] || status=1
+          plugins=$(grep -oP 'for %%P in \(\K[^)]*' build-all.bat)
+          for p in $plugins; do
+            dotnet build Cove.$p -c Release -o build/$p -nologo -clp:NoSummary > log.txt 2>&1
+            code=$?
+            echo "$p: $([ $code = 0 ] && echo ok || echo FAILED)" >> $out
+            grep -E " error " log.txt | sort -u | head -40 >> $out
+            [ $code = 0 ] || status=1
+          done
+          echo "result $([ $status = 0 ] && echo PASS || echo FAIL)" >> $out
+          cat $out
+
+      - name: Publish the result to the build-check branch
+        shell: bash
+        run: |
+          cp build-check.txt /tmp/build-check.txt
+          git config user.name "build-check"
+          git config user.email "build-check@users.noreply.github.com"
+          git checkout --orphan build-check-tmp
+          git rm -rf --quiet . > /dev/null
+          cp /tmp/build-check.txt build-check.txt
+          git add build-check.txt
+          git commit -m "Build check for ${GITHUB_SHA}" > /dev/null
+          git push -f origin HEAD:build-check

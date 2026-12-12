@@ -806,7 +806,22 @@ namespace Cove.Server
             if (message == null || !message.StartsWith("!"))
                 return false;
             string word = message.Split(' ')[0].Substring(1).ToLowerInvariant();
-            return word is "wphud" or "catchcoins" or "banlist" or "chalkchanges";
+            if (word is "wphud" or "catchcoins" or "banlist" or "chalkchanges" or "wpmap")
+                return true;
+            lock (QuietCommands)
+                return QuietCommands.Contains(word);
+        }
+
+        // more quiet commands, added by plugins (so a new plugin's HUD command needs no new Cove.exe)
+        private static readonly HashSet<string> QuietCommands = new();
+
+        /// <summary>Makes a command quiet like the HUD's own: not logged, not relayed to Discord. For commands a mod sends by itself.</summary>
+        public static void AddQuietCommand(string command)
+        {
+            if (string.IsNullOrWhiteSpace(command))
+                return;
+            lock (QuietCommands)
+                QuietCommands.Add(command.Trim().TrimStart('!').ToLowerInvariant());
         }
 
         void OnPlayerChat(
