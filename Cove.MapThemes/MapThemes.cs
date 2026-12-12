@@ -17,6 +17,7 @@ using Steamworks;
 ///   !mapundo                         removes the last decoration that was added
 ///   !maplist                         counts what the shown theme has
 ///   !mapclear all                    removes every decoration of the shown theme
+///   !mapsnow on|off                  the snow blanket on every surface that faces up (winter and christmas)
 /// Each theme keeps its own decorations, so switching from christmas to off and back brings the trees back.
 /// "auto" picks the theme by the server's date (see christmas_dates and winter_dates in mapthemes.txt).
 ///
@@ -24,6 +25,7 @@ using Steamworks;
 ///   lobby data  wp_map = 1          only says "this server has map themes"
 ///   HUD -> us   !wpmap <revision>   hidden hello, after arriving and every 5 minutes
 ///   us -> HUD   chat lines sent only to that player:  wpm:<rev>:<part>:<parts>:<theme>:<snow>:<items>
+///               snow = 0 none, 1 snowfall, 2 snowfall and the snow blanket (HUD 1.22.0+; 1.21.0 shows no snowfall for 2)
 ///               items = kind,x,y,z,rotation,size;...  (x y z in tenths of a meter, rotation in degrees, size in %)
 ///               Digits, commas and colons only: the game's swear filter works on words and removes [ and ].
 /// The game takes at most about 11 chat lines at once from one sender and then one every 1.5 s, so the lines are paced.
@@ -74,6 +76,7 @@ public class MapThemes : CovePlugin
     private string themeSetting = "auto";          // what the file says: off, winter, christmas or auto
     private string christmasDates = "12-01 to 01-06";
     private string winterDates = "";
+    private bool snowCover = true;                 // the snow blanket in themes that have snow
     private string shownTheme = "off";
     private long revision;
 
@@ -133,6 +136,10 @@ public class MapThemes : CovePlugin
         RegisterCommand("maplist", (player, args) => Safe(player, () => OnList(player)));
         SetCommandDescription("maplist", "Counts the decorations of the shown theme");
         SetCommandAccess("maplist", CommandAccess.Admin);
+
+        RegisterCommand("mapsnow", (player, args) => Safe(player, () => OnSnow(player, args)));
+        SetCommandDescription("mapsnow", "Turns the snow blanket on or off (winter and christmas themes)");
+        SetCommandAccess("mapsnow", CommandAccess.Admin);
 
         RegisterCommand("mapclear", (player, args) => Safe(player, () => OnClear(player, args)));
         SetCommandDescription("mapclear", "Removes every decoration of the shown theme. Usage: !mapclear all");
@@ -285,7 +292,7 @@ public class MapThemes : CovePlugin
         int theme = Array.IndexOf(ThemeNames, shownTheme);
         if (theme < 0)
             theme = 0;
-        int snow = ThemeSnow[theme] ? 1 : 0;
+        int snow = ThemeSnow[theme] ? (snowCover ? 2 : 1) : 0;
         var items = new List<string>();
         foreach (Decoration d in decorations)
         {
@@ -499,7 +506,27 @@ public class MapThemes : CovePlugin
             string counts = mine.Count == 0
                 ? "no decorations"
                 : string.Join(", ", mine.GroupBy(d => d.Kind).Select(g => $"{g.Count()} {KindNames[g.Key]}"));
-            SendPlayerChatMessage(player, $"Map theme {shownTheme} (setting: {themeSetting}): {counts}. HUD players: {listeners.Count}.");
+            SendPlayerChatMessage(player, $"Map theme {shownTheme} (setting: {themeSetting}, snow blanket {(snowCover ? "on" : "off")}): {counts}. HUD players: {listeners.Count}.");
+        }
+    }
+
+    private void OnSnow(WFPlayer player, string[] args)
+    {
+        lock (gate)
+        {
+            string wanted = args.Length > 0 ? args[0].Trim().ToLowerInvariant() : "";
+            if (wanted != "on" && wanted != "off")
+            {
+                SendPlayerChatMessage(player, $"The snow blanket is {(snowCover ? "on" : "off")}. Use !mapsnow on or !mapsnow off.");
+                return;
+            }
+            snowCover = wanted == "on";
+            SaveFile();
+            Changed();
+            SendPlayerChatMessage(player, snowCover
+                ? "Snow blanket on: every surface that faces up gets snow in the winter and christmas themes."
+                : "Snow blanket off: only the falling snow stays.");
+            Log($"Map Themes: {player.Username} turned the snow blanket {wanted}.");
         }
     }
 
@@ -563,6 +590,7 @@ public class MapThemes : CovePlugin
     {
         var list = new List<Decoration>();
         string setting = "auto", xmas = "12-01 to 01-06", winter = "";
+        bool cover = true;
         try
         {
             foreach (string raw in File.ReadAllLines(path))
@@ -584,6 +612,8 @@ public class MapThemes : CovePlugin
                         xmas = value;
                     else if (key == "winter_dates")
                         winter = value;
+                    else if (key == "snow_cover")
+                        cover = value.ToLowerInvariant() is not ("off" or "no" or "false" or "0");
                     continue;
                 }
                 // a decoration: theme kind x y z rotation size
@@ -612,6 +642,7 @@ public class MapThemes : CovePlugin
         themeSetting = setting;
         christmasDates = xmas;
         winterDates = winter;
+        snowCover = cover;
         shownTheme = PickTheme(DateTime.Now);
         loadedWriteTime = File.GetLastWriteTimeUtc(path);
     }
@@ -630,6 +661,8 @@ public class MapThemes : CovePlugin
         sb.AppendLine($"theme = {themeSetting}");
         sb.AppendLine($"christmas_dates = {christmasDates}");
         sb.AppendLine($"winter_dates = {winterDates}");
+        sb.AppendLine("# snow_cover = on puts snow on every surface that faces up in the winter and christmas themes");
+        sb.AppendLine($"snow_cover = {(snowCover ? "on" : "off")}");
         sb.AppendLine();
         foreach (Decoration d in decorations)
         {
