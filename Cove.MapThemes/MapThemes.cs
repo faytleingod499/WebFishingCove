@@ -176,6 +176,7 @@ public class MapThemes : CovePlugin
     public override void onUpdate()
     {
         long now = Environment.TickCount64;
+        List<(WFPlayer, string)> due = new();
         try
         {
             MarkLobby(now);
@@ -202,8 +203,13 @@ public class MapThemes : CovePlugin
                         Changed();
                     }
                 }
-                SendQueued(now);
+                due = SendQueued(now);
             }
+            // Sent OUTSIDE our lock. Sending takes the server's state lock, and the network thread holds that lock while it
+            // hands us actor_update packets (onNetworkPacket, which takes our lock). Sending inside our lock deadlocked the
+            // server on 2026-12-11 23:54 (tick waiting for the state lock, network waiting for our lock).
+            foreach (var (player, line) in due)
+                SendPlayerChatMessage(player, line);
         }
         catch (Exception e)
         {
@@ -329,8 +335,10 @@ public class MapThemes : CovePlugin
 
     private static string Tenths(float v) => ((int)Math.Round(v * 10f)).ToString(CultureInfo.InvariantCulture);
 
-    private void SendQueued(long now)
+    // Takes the lines that are due off the queues; the caller sends them after letting go of our lock.
+    private List<(WFPlayer, string)> SendQueued(long now)
     {
+        var due = new List<(WFPlayer, string)>();
         foreach (var pair in outbox.ToList())
         {
             ulong id = pair.Key;
@@ -357,11 +365,12 @@ public class MapThemes : CovePlugin
                 lastBurst[id] = now;
             }
             for (int i = 0; i < burst && lines.Count > 0; i++)
-                SendPlayerChatMessage(player, lines.Dequeue());
+                due.Add((player, lines.Dequeue()));
             nextSend[id] = now + PaceMs;
             if (lines.Count == 0)
                 outbox.Remove(id);
         }
+        return due;
     }
 
     // ---- admin commands ----
