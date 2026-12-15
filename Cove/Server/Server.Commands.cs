@@ -281,35 +281,21 @@ namespace Cove.Server
                 command: "prev",
                 aliases: ["recent"],
                 cb: (player, args) =>
-            {
+                {
                     if (!isPlayerAdmin(player.SteamId))
                         return;
-                    string players = "Previous Players:";
-                foreach (var prevPlayer in PreviousPlayers)
-                {
-                        if (prevPlayer.State == PlayerState.InGame)
-                            continue;
-
-                    // we dont want to show players that left more than 10 minutes ago
-                        if ((DateTime.UtcNow - DateTimeOffset .FromUnixTimeSeconds(prevPlayer.leftTimestamp) .UtcDateTime).TotalMinutes > 10)
+                    if (!TryReadPrevWindow(args, out int windowMinutes))
                     {
-                        continue;
+                        messagePlayer($"Usage: !prev [time]  (time like 30m, 2h or 12h, up to {PrevMaxMinutes / 60} hours, default {PrevDefaultMinutes} minutes)", player.SteamId);
+                        return;
                     }
-
-                    string timeLeft =
-                        $"{Math.Round((DateTime.UtcNow - DateTimeOffset.FromUnixTimeSeconds(prevPlayer.leftTimestamp).UtcDateTime).TotalMinutes)} minutes ago";
-                        players +=
-                            "\n"
-                            + (
-                                $"{prevPlayer.Username} [{prevPlayer.SteamId.ToString()}] ({prevPlayer.FisherID}) - Left: {timeLeft}\n"
-                            );
-                }
-                    messagePlayer(players, player.SteamId);
+                    foreach (string chunk in BuildPrevPlayersText(windowMinutes))
+                        messagePlayer(chunk, player.SteamId);
                 }
             );
             SetCommandDescription(
                 "prev",
-                "Shows a list of previous players that were connected to the server"
+                $"Shows players who left lately, newest first | Usage: !prev [time like 30m, 2h, 12h] (default {PrevDefaultMinutes} minutes, up to {PrevMaxMinutes / 60} hours)"
             );
             SetCommandAccess("prev", CommandAccess.Admin);
 
