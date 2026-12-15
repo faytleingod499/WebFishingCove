@@ -268,7 +268,7 @@ public partial class MapThemes
         var lines = new List<(WFPlayer, string)>();
         foreach (WFPlayer p in GetAllPlayers())
         {
-            if (listeners.ContainsKey(p.SteamId.m_SteamID))
+            if (fireworkListeners.Contains(p.SteamId.m_SteamID))
                 lines.Add((p, line));
         }
         return lines;

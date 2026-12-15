@@ -91,6 +91,7 @@ public partial class MapThemes : CovePlugin
 
     // players whose HUD said hello: Steam ID -> the revision they have
     private readonly Dictionary<ulong, long> listeners = new();
+    private readonly HashSet<ulong> fireworkListeners = new(); // HUDs new enough to take the wpk show lines (hello "!wpmap <rev> 2")
     // lines waiting to go to a player, and when the next one may go
     private readonly Dictionary<ulong, Queue<string>> outbox = new();
     private readonly Dictionary<ulong, long> nextSend = new();
@@ -250,6 +251,7 @@ public partial class MapThemes : CovePlugin
         {
             ulong id = player.SteamId.m_SteamID;
             listeners.Remove(id);
+            fireworkListeners.Remove(id);
             outbox.Remove(id);
             nextSend.Remove(id);
             lastBurst.Remove(id);
@@ -276,10 +278,16 @@ public partial class MapThemes : CovePlugin
     private void OnHello(WFPlayer player, string[] args)
     {
         long theirs = args.Length > 0 && long.TryParse(args[0], out long r) ? r : -1;
+        // the HUD's map protocol: 2 and up knows fireworks; an older HUD would show the show lines in its chat
+        int protocol = args.Length > 1 && int.TryParse(args[1], out int p) ? p : 1;
         lock (gate)
         {
             ulong id = player.SteamId.m_SteamID;
             listeners[id] = theirs;
+            if (protocol >= 2)
+                fireworkListeners.Add(id);
+            else
+                fireworkListeners.Remove(id);
             if (theirs != revision)
                 Queue(id);
         }
