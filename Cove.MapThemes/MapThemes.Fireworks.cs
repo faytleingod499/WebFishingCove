@@ -21,6 +21,7 @@ public partial class MapThemes
     private const string LauncherTheme = "fireworks";
     private const int MaxLaunchers = 40;
     private const string ShowHeader = "wpk";
+    private const int EffectBits = 0xFFFF;
 
     // (name, min, max, default) for each settings number, in order. The HUD has the same table.
     private static readonly (string Name, int Min, int Max, int Default)[] FireworkFields =
@@ -32,7 +33,7 @@ public partial class MapThemes
         ("color", 0, 1000, 560),        // the color slider: below 60 white, then the hues
         ("colormode", 0, 3, 0),         // single, two colors, rainbow, random
         ("color2", 0, 1000, 120),
-        ("effects", 0, 63, 8),          // 1 crackle, 2 glitter trail, 4 strobe, 8 flash, 16 whistle, 32 falling glitter
+        ("effects", 0, 65535, 8),       // checkboxes, one bit each: 1 crackle, 2 glitter trail, 4 strobe, 8 flash, 16 whistle, 32 falling glitter
         ("rockets", 1, 8, 1),           // rockets per volley
         ("spread", 0, 45, 10),          // degrees the rockets of a volley lean apart
         ("repeats", 1, 60, 5),          // volleys
@@ -98,7 +99,11 @@ public partial class MapThemes
         {
             var field = FireworkFields[i];
             int value = i < parts.Length && int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)
-                ? Math.Clamp(v, field.Min, field.Max)
+                ? (field.Name == "effects"
+                    // checkboxes: masked, never clamped (clamping a newer effect's bit would turn every effect on);
+                    // bits this version doesn't know are kept for HUDs that do
+                    ? (v >= 0 ? v & EffectBits : field.Default)
+                    : Math.Clamp(v, field.Min, field.Max))
                 : field.Default;
             values.Add(value.ToString(CultureInfo.InvariantCulture));
         }
