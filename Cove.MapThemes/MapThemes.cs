@@ -30,7 +30,7 @@ using Steamworks;
 ///               Digits, commas and colons only: the game's swear filter works on words and removes [ and ].
 /// The game takes at most about 11 chat lines at once from one sender and then one every 1.5 s, so the lines are paced.
 /// </summary>
-public class MapThemes : CovePlugin
+public partial class MapThemes : CovePlugin
 {
     private const string FileName = "mapthemes.txt";
     private const string LineHeader = "wpm";
@@ -52,14 +52,15 @@ public class MapThemes : CovePlugin
         ["snowman"] = (2, 100),
         ["present"] = (3, 100),
         ["candycane"] = (4, 100),
+        ["launcher"] = (5, 100),
     };
     private static readonly Dictionary<int, string> KindNames = new()
     {
-        [1] = "tree", [2] = "snowman", [3] = "present", [4] = "candycane",
+        [1] = "tree", [2] = "snowman", [3] = "present", [4] = "candycane", [5] = "launcher",
     };
     private static readonly Dictionary<int, float> KindReach = new()
     {
-        [1] = 2.6f, [2] = 1.6f, [3] = 1.2f, [4] = 1.2f,
+        [1] = 2.6f, [2] = 1.6f, [3] = 1.2f, [4] = 1.2f, [5] = 1.6f,
     };
 
     private class Decoration
@@ -69,6 +70,9 @@ public class MapThemes : CovePlugin
         public float X, Y, Z;
         public int Rot;
         public int Size = 100;
+        public int Id;               // stable number, so the HUD's launcher menu can name the one it edits
+        public string Settings = ""; // launchers only: the fireworks settings (MapThemes.Fireworks.cs)
+        public bool IsLauncher => Kind == LauncherKind;
     }
 
     private readonly object gate = new();
@@ -122,7 +126,7 @@ public class MapThemes : CovePlugin
         SetCommandAccess("maptheme", CommandAccess.Admin);
 
         RegisterCommand("mapadd", (player, args) => Safe(player, () => OnAdd(player, args)));
-        SetCommandDescription("mapadd", "Puts a decoration in front of you: tree, smalltree, snowman, present, candycane, then size % (optional)");
+        SetCommandDescription("mapadd", "Puts a decoration in front of you: tree, smalltree, snowman, present, candycane or launcher, then size % (optional)");
         SetCommandAccess("mapadd", CommandAccess.Admin);
 
         RegisterCommand("mapremove", (player, args) => Safe(player, () => OnRemove(player)));
@@ -142,12 +146,15 @@ public class MapThemes : CovePlugin
         SetCommandAccess("mapsnow", CommandAccess.Admin);
 
         RegisterCommand("mapclear", (player, args) => Safe(player, () => OnClear(player, args)));
-        SetCommandDescription("mapclear", "Removes every decoration of the shown theme. Usage: !mapclear all");
+        SetCommandDescription("mapclear", "Removes every decoration of the shown theme (!mapclear all) or every fireworks launcher (!mapclear launchers)");
         SetCommandAccess("mapclear", CommandAccess.Admin);
+
+        InitFireworks();
     }
 
     public override void onEnd()
     {
+        EndFireworks();
         try
         {
             CSteamID lobby = ParentServer.SteamLobby;
@@ -302,13 +309,18 @@ public class MapThemes : CovePlugin
         var items = new List<string>();
         foreach (Decoration d in decorations)
         {
-            if (d.Theme != shownTheme)
+            // fireworks launchers are shown whatever the theme
+            if (d.Theme != shownTheme && !d.IsLauncher)
                 continue;
-            items.Add(string.Join(",",
+            string item = string.Join(",",
                 d.Kind.ToString(CultureInfo.InvariantCulture),
                 Tenths(d.X), Tenths(d.Y), Tenths(d.Z),
                 d.Rot.ToString(CultureInfo.InvariantCulture),
-                d.Size.ToString(CultureInfo.InvariantCulture)));
+                d.Size.ToString(CultureInfo.InvariantCulture));
+            // launchers: ,id,settings (settings are numbers joined by '.'; HUDs before 1.25.0 skip these items)
+            if (d.IsLauncher)
+                item += "," + d.Id.ToString(CultureInfo.InvariantCulture) + "," + d.Settings;
+            items.Add(item);
         }
 
         // pack items into lines that stay short enough
@@ -408,7 +420,7 @@ public class MapThemes : CovePlugin
     {
         if (args.Length == 0 || !KindByName.TryGetValue(args[0].Trim().ToLowerInvariant(), out var kind))
         {
-            SendPlayerChatMessage(player, "Usage: !mapadd tree, smalltree, snowman, present or candycane, then size % (optional, 25-300)");
+            SendPlayerChatMessage(player, "Usage: !mapadd tree, smalltree, snowman, present, candycane or launcher, then size % (optional, 25-300)");
             return;
         }
         int size = kind.Size;
@@ -422,12 +434,18 @@ public class MapThemes : CovePlugin
         }
         lock (gate)
         {
-            if (shownTheme == "off")
+            bool launcher = kind.Code == LauncherKind;
+            if (launcher && decorations.Count(d => d.IsLauncher) >= MaxLaunchers)
+            {
+                SendPlayerChatMessage(player, $"There are already {MaxLaunchers} fireworks launchers, the most there can be.");
+                return;
+            }
+            if (!launcher && shownTheme == "off")
             {
                 SendPlayerChatMessage(player, "No theme is on. Turn one on first, like !maptheme christmas.");
                 return;
             }
-            if (decorations.Count(d => d.Theme == shownTheme) >= MaxPerTheme)
+            if (!launcher && decorations.Count(d => d.Theme == shownTheme) >= MaxPerTheme)
             {
                 SendPlayerChatMessage(player, $"The {shownTheme} theme already has {MaxPerTheme} decorations, the most it can have.");
                 return;
@@ -443,7 +461,9 @@ public class MapThemes : CovePlugin
             float reach = KindReach[kind.Code] * size / 100f;
             var d = new Decoration
             {
-                Theme = shownTheme,
+                Theme = launcher ? LauncherTheme : shownTheme,
+                Id = NextId(),
+                Settings = launcher ? DefaultFireworkSettings : "",
                 Kind = kind.Code,
                 X = pos.x - (float)Math.Sin(yaw) * reach,
                 Y = pos.y,
@@ -454,6 +474,11 @@ public class MapThemes : CovePlugin
             decorations.Add(d);
             SaveFile();
             Changed();
+            if (launcher)
+            {
+                SendPlayerChatMessage(player, $"Added fireworks launcher {d.Id} ({decorations.Count(x => x.IsLauncher)} of {MaxLaunchers}). Stand next to it and press L to set it up, !fwfire {d.Id} to try it, !mapundo takes it back.");
+                return;
+            }
             int count = decorations.Count(x => x.Theme == shownTheme);
             SendPlayerChatMessage(player, $"Added a {args[0].Trim().ToLowerInvariant()} to {shownTheme} ({count} of {MaxPerTheme}). !mapundo takes it back.");
         }
@@ -468,7 +493,7 @@ public class MapThemes : CovePlugin
             float bestDist = RemoveRadius;
             foreach (Decoration d in decorations)
             {
-                if (d.Theme != shownTheme || pos == null)
+                if ((d.Theme != shownTheme && !d.IsLauncher) || pos == null)
                     continue;
                 float dx = d.X - pos.x, dy = d.Y - pos.y, dz = d.Z - pos.z;
                 float dist = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
@@ -494,7 +519,7 @@ public class MapThemes : CovePlugin
     {
         lock (gate)
         {
-            Decoration? last = decorations.LastOrDefault(d => d.Theme == shownTheme);
+            Decoration? last = decorations.LastOrDefault(d => d.Theme == shownTheme || d.IsLauncher);
             if (last == null)
             {
                 SendPlayerChatMessage(player, $"The {shownTheme} theme has no decorations.");
@@ -515,7 +540,8 @@ public class MapThemes : CovePlugin
             string counts = mine.Count == 0
                 ? "no decorations"
                 : string.Join(", ", mine.GroupBy(d => d.Kind).Select(g => $"{g.Count()} {KindNames[g.Key]}"));
-            SendPlayerChatMessage(player, $"Map theme {shownTheme} (setting: {themeSetting}, snow blanket {(snowCover ? "on" : "off")}): {counts}. HUD players: {listeners.Count}.");
+            int launchers = decorations.Count(d => d.IsLauncher);
+            SendPlayerChatMessage(player, $"Map theme {shownTheme} (setting: {themeSetting}, snow blanket {(snowCover ? "on" : "off")}): {counts}. Fireworks launchers: {launchers}. HUD players: {listeners.Count}.");
         }
     }
 
@@ -541,9 +567,21 @@ public class MapThemes : CovePlugin
 
     private void OnClear(WFPlayer player, string[] args)
     {
+        if (args.Length > 0 && args[0].Trim().ToLowerInvariant() == "launchers")
+        {
+            lock (gate)
+            {
+                int gone = decorations.RemoveAll(d => d.IsLauncher);
+                SaveFile();
+                Changed();
+                SendPlayerChatMessage(player, $"Removed {gone} fireworks launcher(s).");
+                Log($"Map Themes: {player.Username} removed {gone} fireworks launcher(s).");
+            }
+            return;
+        }
         if (args.Length == 0 || args[0].Trim().ToLowerInvariant() != "all")
         {
-            SendPlayerChatMessage(player, "This removes every decoration of the shown theme. Type !mapclear all to do it.");
+            SendPlayerChatMessage(player, "This removes every decoration of the shown theme. Type !mapclear all to do it (or !mapclear launchers for the fireworks launchers).");
             return;
         }
         lock (gate)
@@ -626,25 +664,42 @@ public class MapThemes : CovePlugin
                     continue;
                 }
                 // a decoration: theme kind x y z rotation size
+                // (launchers: fireworks launcher x y z rotation size id settings)
                 string[] f = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                if (f.Length < 5 || Array.IndexOf(ThemeNames, f[0].ToLowerInvariant()) <= 0)
+                if (f.Length < 5)
                     continue;
                 if (!KindByName.TryGetValue(f[1].ToLowerInvariant(), out var kind))
+                    continue;
+                bool isLauncher = kind.Code == LauncherKind;
+                if (isLauncher ? f[0].ToLowerInvariant() != LauncherTheme : Array.IndexOf(ThemeNames, f[0].ToLowerInvariant()) <= 0)
                     continue;
                 if (!TryFloat(f[2], out float x) || !TryFloat(f[3], out float y) || !TryFloat(f[4], out float z))
                     continue;
                 int rot = f.Length > 5 && int.TryParse(f[5], out int r) ? ((r % 360) + 360) % 360 : 0;
                 int size = f.Length > 6 && int.TryParse(f[6], out int s) ? Math.Clamp(s, 25, 300) : kind.Size;
                 string theme = f[0].ToLowerInvariant();
-                if (list.Count(d => d.Theme == theme) >= MaxPerTheme)
+                if (list.Count(d => d.Theme == theme) >= (isLauncher ? MaxLaunchers : MaxPerTheme))
                     continue;
-                list.Add(new Decoration { Theme = theme, Kind = kind.Code, X = x, Y = y, Z = z, Rot = rot, Size = size });
+                int id = f.Length > 7 && int.TryParse(f[7], out int parsedId) && parsedId > 0 ? parsedId : 0;
+                string settings = isLauncher ? CleanFireworkSettings(f.Length > 8 ? f[8] : "") : "";
+                list.Add(new Decoration { Theme = theme, Kind = kind.Code, X = x, Y = y, Z = z, Rot = rot, Size = size, Id = id, Settings = settings });
             }
         }
         catch (Exception e)
         {
             Log($"Map Themes: could not read {FileName}: {e.Message}");
             return; // keep what we had
+        }
+        // every decoration gets a stable id (missing or repeated ones get new numbers)
+        var seen = new HashSet<int>();
+        int top = list.Count == 0 ? 0 : list.Max(d => d.Id);
+        foreach (Decoration d in list)
+        {
+            if (d.Id <= 0 || !seen.Add(d.Id))
+            {
+                d.Id = ++top;
+                seen.Add(d.Id);
+            }
         }
         decorations.Clear();
         decorations.AddRange(list);
@@ -665,8 +720,9 @@ public class MapThemes : CovePlugin
         sb.AppendLine("# Map Themes: seasonal decorations shown by the Wolfpark HUD.");
         sb.AppendLine("# theme = off, winter, christmas or auto (auto picks by the server's date)");
         sb.AppendLine("# Dates are month-day, both days included: 12-01 to 01-06. Leave winter_dates empty for no winter.");
-        sb.AppendLine("# Decorations are added in game with !mapadd; each line is: theme kind x y z rotation size%");
-        sb.AppendLine("# Kinds: tree, snowman, present, candycane. The file is read again about 10 s after you save it.");
+        sb.AppendLine("# Decorations are added in game with !mapadd; each line is: theme kind x y z rotation size% id");
+        sb.AppendLine("# Kinds: tree, snowman, present, candycane, launcher. The file is read again about 10 s after you save it.");
+        sb.AppendLine("# Fireworks launchers (theme 'fireworks', shown in every theme) end with their settings, set in game with L.");
         sb.AppendLine($"theme = {themeSetting}");
         sb.AppendLine($"christmas_dates = {christmasDates}");
         sb.AppendLine($"winter_dates = {winterDates}");
@@ -681,7 +737,9 @@ public class MapThemes : CovePlugin
                 d.Y.ToString("0.00", CultureInfo.InvariantCulture),
                 d.Z.ToString("0.00", CultureInfo.InvariantCulture),
                 d.Rot.ToString(CultureInfo.InvariantCulture),
-                d.Size.ToString(CultureInfo.InvariantCulture)));
+                d.Size.ToString(CultureInfo.InvariantCulture),
+                d.Id.ToString(CultureInfo.InvariantCulture))
+                + (d.IsLauncher ? " " + d.Settings : ""));
         }
         string tmp = path + ".tmp";
         File.WriteAllText(tmp, sb.ToString());

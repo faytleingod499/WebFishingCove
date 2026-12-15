@@ -110,6 +110,7 @@ public class Feed : CovePlugin
             "meteor" => "Calls down a meteor: an alien fish falls from the sky for anyone to catch.",
             "fish" => "Makes a fish shadow appear in the water for anyone to catch.",
             "raincloud" => "Summons a rain cloud. Fish bite a little more under the rain.",
+            "fireworks" => "Starts a fireworks show from the island's launchers, for everyone with the Wolfpark HUD.",
             "voidportal" => "Opens a void portal somewhere on the map for 10 minutes.",
             "buff:speed" => "For you only, 5 minutes: you sprint 30% faster.",
             "buff:speed_burst" => "For you only, 15 seconds: you sprint 4 times faster.",
@@ -989,6 +990,12 @@ public class Feed : CovePlugin
             case "fish": ParentServer.spawnFish(); break;
             case "raincloud": ParentServer.spawnRainCloud(); break;
             case "voidportal": ParentServer.spawnVoidPortal(); break;
+            case "fireworks":
+                // Map Themes runs the show; it says no (and the coins go back) when it isn't loaded, there are no
+                // launchers, or a show is already going
+                if (!PluginSignals.Send("fireworks", player))
+                    throw new InvalidOperationException("no fireworks show could start (Map Themes not loaded, no launchers, or a show is going)");
+                break;
             default: throw new InvalidOperationException($"unknown shop action \"{action}\"");
         }
     }
@@ -1438,9 +1445,9 @@ public class Feed : CovePlugin
         }
         string action = parts[3].ToLowerInvariant();
         bool validBuff = action.StartsWith("buff:", StringComparison.Ordinal) && BuffDrinks.Contains(action.Substring(5));
-        if (action != "meteor" && action != "fish" && action != "raincloud" && action != "voidportal" && !validBuff)
+        if (action != "meteor" && action != "fish" && action != "raincloud" && action != "voidportal" && action != "fireworks" && !validBuff)
         {
-            Log($"shop item \"{value}\": the action must be meteor, fish, raincloud, voidportal or buff:<{string.Join("|", BuffDrinks)}>.");
+            Log($"shop item \"{value}\": the action must be meteor, fish, raincloud, voidportal, fireworks or buff:<{string.Join("|", BuffDrinks)}>.");
             return false;
         }
         int cooldown = 0;
@@ -1471,6 +1478,7 @@ public class Feed : CovePlugin
             if (!File.Exists(shopPath))
                 EnsureShopFileExists(next);
             AddDefaultBuffItemsOnce();
+            AddDefaultFireworksItemOnce();
 
             loadedShopWriteTime = File.GetLastWriteTimeUtc(shopPath);
 
@@ -1622,6 +1630,30 @@ public class Feed : CovePlugin
         };
         File.AppendAllText(shopPath, (text.EndsWith('\n') ? "" : nl) + string.Join(nl, lines));
         Log($"Added the buff items to {ShopFileName}.");
+    }
+
+    // The fireworks show item (Map Themes launchers), added once like the buffs; the marker stops it coming back.
+    private const string FireworksMarker = "# Feed added the fireworks item below once";
+
+    private void AddDefaultFireworksItemOnce()
+    {
+        if (!File.Exists(shopPath))
+            return;
+        string text = File.ReadAllText(shopPath);
+        if (text.Contains(FireworksMarker, StringComparison.Ordinal))
+            return;
+        string nl = text.Contains("\r\n") ? "\r\n" : "\n";
+        string[] lines =
+        {
+            "",
+            FireworksMarker + " (needs the Map Themes plugin and launchers placed with !mapadd launcher). Change the price and the",
+            "# cooldown (seconds, for everyone) as you like; delete it if you don't want it: it will not be added again.",
+            "item = fireworks | Fireworks Show | 60 | fireworks | 180",
+            $"describe = fireworks | {DefaultDescription("fireworks")}",
+            "",
+        };
+        File.AppendAllText(shopPath, (text.EndsWith('\n') ? "" : nl) + string.Join(nl, lines));
+        Log($"Added the fireworks item to {ShopFileName}.");
     }
 
     // Writes a  describe = id | text  line into shop.txt for every item that has none, once, so the descriptions are

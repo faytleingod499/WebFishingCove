@@ -1,0 +1,282 @@
+using System.Globalization;
+using Cove.Server;
+using Cove.Server.Actor;
+using Cove.Server.Plugins;
+
+/// <summary>
+/// Fireworks: launchers are decorations of kind 5 ("launcher"), kept in the theme "fireworks" so they show in every theme.
+/// Each has an id and settings (16 numbers joined by '.', see FireworkFields), set by admins in the Wolfpark HUD's launcher
+/// menu (it sends the hidden !fwset). A show is one chat line to every HUD player:
+///     wpk:&lt;seed&gt;:&lt;entry&gt;-&lt;entry&gt;...     entry = id, or id_settings (so a just-saved launcher plays its new settings)
+///     wpk:&lt;seed&gt;:stop                     stops a show
+/// Every HUD builds the same show from the seed and each launcher's settings, so everyone sees the same rockets.
+///
+/// Admin commands: !fireworks (all launchers that join shows), !fireworks stop, !fwfire &lt;id&gt; (one launcher now),
+/// !fwset &lt;id&gt; &lt;settings&gt; (from the HUD menu), !mapclear launchers. The Feed shop's "fireworks" action starts a show
+/// through PluginSignals ("fireworks"); it is refused (and Feed gives the coins back) while a show is going.
+/// </summary>
+public partial class MapThemes
+{
+    private const int LauncherKind = 5;
+    private const string LauncherTheme = "fireworks";
+    private const int MaxLaunchers = 40;
+    private const string ShowHeader = "wpk";
+
+    // (name, min, max, default) for each settings number, in order. The HUD has the same table.
+    private static readonly (string Name, int Min, int Max, int Default)[] FireworkFields =
+    {
+        ("version", 1, 1, 1),
+        ("height", 8, 90, 32),          // meters the rocket climbs
+        ("size", 2, 30, 10),            // burst radius in meters
+        ("shape", 0, 6, 0),             // peony, ring, willow, palm, heart, star, crossette
+        ("color", 0, 1000, 560),        // the color slider: below 60 white, then the hues
+        ("colormode", 0, 3, 0),         // single, two colors, rainbow, random
+        ("color2", 0, 1000, 120),
+        ("effects", 0, 63, 8),          // 1 crackle, 2 glitter trail, 4 strobe, 8 flash, 16 whistle, 32 falling glitter
+        ("rockets", 1, 8, 1),           // rockets per volley
+        ("spread", 0, 45, 10),          // degrees the rockets of a volley lean apart
+        ("repeats", 1, 60, 5),          // volleys
+        ("interval", 2, 100, 15),       // tenths of a second between volleys
+        ("delay", 0, 600, 0),           // tenths of a second after the show starts
+        ("sparks", 20, 400, 140),       // sparks per burst
+        ("burst", 8, 60, 25),           // tenths of a second a burst lasts
+        ("inshows", 0, 1, 1),           // joins !fireworks and bought shows
+    };
+
+    private static readonly string DefaultFireworkSettings = string.Join(".", FireworkFields.Select(f => f.Default.ToString(CultureInfo.InvariantCulture)));
+
+    private int nextDecorationId;
+    private long showEndsAt; // Environment.TickCount64 when the running show is over
+    private readonly Random showRandom = new();
+
+    private void InitFireworks()
+    {
+        RegisterCommand("fireworks", (player, args) => Safe(player, () => OnFireworks(player, args)));
+        SetCommandDescription("fireworks", "Starts a fireworks show from every launcher (or !fireworks stop)");
+        SetCommandAccess("fireworks", CommandAccess.Admin);
+
+        RegisterCommand("fwfire", (player, args) => Safe(player, () => OnFireOne(player, args)));
+        SetCommandDescription("fwfire", "Fires one fireworks launcher now. Usage: !fwfire <id>");
+        SetCommandAccess("fwfire", CommandAccess.Admin);
+
+        RegisterCommand("fwset", (player, args) => Safe(player, () => OnSetLauncher(player, args)));
+        SetCommandDescription("fwset", "Used by the Wolfpark HUD's launcher menu to save a launcher's settings");
+        SetCommandAccess("fwset", CommandAccess.Admin);
+
+        // the HUD sends !fwset by itself: keep it out of the console and Discord like the other HUD commands
+        try
+        {
+            CoveServer.AddQuietCommand("fwset");
+        }
+        catch (Exception) { } // an older Cove.dll without it: the command still works, it is only logged
+
+        PluginSignals.Handle("fireworks", ShopShow);
+    }
+
+    private void EndFireworks()
+    {
+        try
+        {
+            PluginSignals.Remove("fireworks");
+        }
+        catch (Exception) { }
+    }
+
+    private int NextId()
+    {
+        int top = decorations.Count == 0 ? 0 : decorations.Max(d => d.Id);
+        nextDecorationId = Math.Max(nextDecorationId, top) + 1;
+        return nextDecorationId;
+    }
+
+    /// <summary>Settings text from the HUD or the file, every number clamped to its range; anything unreadable is the default.</summary>
+    private static string CleanFireworkSettings(string text)
+    {
+        string[] parts = (text ?? "").Split('.');
+        var values = new List<string>();
+        for (int i = 0; i < FireworkFields.Length; i++)
+        {
+            var field = FireworkFields[i];
+            int value = i < parts.Length && int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)
+                ? Math.Clamp(v, field.Min, field.Max)
+                : field.Default;
+            values.Add(value.ToString(CultureInfo.InvariantCulture));
+        }
+        return string.Join(".", values);
+    }
+
+    private static int SettingValue(string settings, string name)
+    {
+        int index = Array.FindIndex(FireworkFields, f => f.Name == name);
+        string[] parts = settings.Split('.');
+        return index >= 0 && index < parts.Length && int.TryParse(parts[index], out int v) ? v : FireworkFields[index].Default;
+    }
+
+    // seconds a launcher's part of a show lasts: start delay, its volleys, the climb and the burst
+    private static double LauncherSeconds(string settings)
+    {
+        double delay = SettingValue(settings, "delay") / 10.0;
+        double volleys = (SettingValue(settings, "repeats") - 1) * SettingValue(settings, "interval") / 10.0;
+        double climb = SettingValue(settings, "height") / 22.0;
+        double burst = SettingValue(settings, "burst") / 10.0;
+        return delay + volleys + climb + burst + 1.0;
+    }
+
+    // ---- commands ----
+
+    private void OnFireworks(WFPlayer player, string[] args)
+    {
+        if (args.Length > 0 && args[0].Trim().ToLowerInvariant() == "stop")
+        {
+            List<(WFPlayer, string)> stopLines;
+            lock (gate)
+            {
+                showEndsAt = 0;
+                stopLines = ShowLines($"{ShowHeader}:{showRandom.Next(1, int.MaxValue)}:stop");
+            }
+            SendAll(stopLines);
+            SendPlayerChatMessage(player, "Fireworks stopped.");
+            return;
+        }
+        List<(WFPlayer, string)> lines;
+        int count;
+        lock (gate)
+        {
+            var launchers = decorations.Where(d => d.IsLauncher && SettingValue(d.Settings, "inshows") == 1).ToList();
+            count = launchers.Count;
+            if (count == 0)
+            {
+                SendPlayerChatMessage(player, "No launcher joins shows. Place one with !mapadd launcher (or turn on \"Join shows\" in its menu).");
+                return;
+            }
+            lines = StartShow(launchers, false);
+        }
+        SendAll(lines);
+        SendPlayerChatMessage(player, $"Fireworks! {count} launcher(s).");
+        Log($"Map Themes: {player.Username} started a fireworks show ({count} launchers).");
+    }
+
+    private void OnFireOne(WFPlayer player, string[] args)
+    {
+        if (args.Length == 0 || !int.TryParse(args[0].Trim(), out int id))
+        {
+            SendPlayerChatMessage(player, "Usage: !fwfire <launcher id> (the id is shown in the launcher's menu)");
+            return;
+        }
+        List<(WFPlayer, string)> lines;
+        lock (gate)
+        {
+            Decoration? launcher = decorations.FirstOrDefault(d => d.IsLauncher && d.Id == id);
+            if (launcher == null)
+            {
+                SendPlayerChatMessage(player, $"There is no launcher {id}.");
+                return;
+            }
+            // with its settings in the line, so it plays what was just saved even if the list hasn't reached everyone
+            lines = StartShow(new List<Decoration> { launcher }, true);
+        }
+        SendAll(lines);
+    }
+
+    private void OnSetLauncher(WFPlayer player, string[] args)
+    {
+        if (args.Length < 2 || !int.TryParse(args[0].Trim(), out int id))
+        {
+            SendPlayerChatMessage(player, "Usage: !fwset <launcher id> <settings> (the Wolfpark HUD's launcher menu sends this)");
+            return;
+        }
+        lock (gate)
+        {
+            Decoration? launcher = decorations.FirstOrDefault(d => d.IsLauncher && d.Id == id);
+            if (launcher == null)
+            {
+                SendPlayerChatMessage(player, $"There is no launcher {id}.");
+                return;
+            }
+            string settings = CleanFireworkSettings(args[1].Trim());
+            if (settings == launcher.Settings)
+            {
+                SendPlayerChatMessage(player, $"Launcher {id} saved.");
+                return;
+            }
+            launcher.Settings = settings;
+            SaveFile();
+            Changed(); // everyone's HUD gets the new settings
+            SendPlayerChatMessage(player, $"Launcher {id} saved.");
+            Log($"Map Themes: {player.Username} set launcher {id} to {settings}.");
+        }
+    }
+
+    // the Feed shop's "fireworks" item (on the network thread, like a command)
+    private bool ShopShow(WFPlayer? player, string argument)
+    {
+        List<(WFPlayer, string)> lines;
+        lock (gate)
+        {
+            var launchers = decorations.Where(d => d.IsLauncher && SettingValue(d.Settings, "inshows") == 1).ToList();
+            if (launchers.Count == 0)
+            {
+                if (player != null)
+                    SendPlayerChatMessage(player, "There are no fireworks launchers on the island yet.");
+                return false;
+            }
+            if (Environment.TickCount64 < showEndsAt)
+            {
+                if (player != null)
+                    SendPlayerChatMessage(player, "A fireworks show is already going, try again when it ends.");
+                return false;
+            }
+            lines = StartShow(launchers, false);
+        }
+        SendAll(lines);
+        Log($"Map Themes: {player?.Username ?? "someone"} bought a fireworks show.");
+        return true;
+    }
+
+    // ---- the show line ----
+
+    private List<(WFPlayer, string)> StartShow(List<Decoration> launchers, bool withSettings)
+    {
+        int seed = showRandom.Next(1, int.MaxValue);
+        var entries = launchers.Select(d => withSettings
+            ? d.Id.ToString(CultureInfo.InvariantCulture) + "_" + d.Settings
+            : d.Id.ToString(CultureInfo.InvariantCulture)).ToList();
+        double seconds = launchers.Max(d => LauncherSeconds(d.Settings));
+        showEndsAt = Math.Max(showEndsAt, Environment.TickCount64 + (long)(seconds * 1000));
+        // one line if it fits (it always does for ids alone: 40 launchers); split by launchers otherwise
+        var bodies = new List<string>();
+        string current = "";
+        foreach (string entry in entries)
+        {
+            if (current.Length > 0 && current.Length + 1 + entry.Length > MaxLineChars - 24)
+            {
+                bodies.Add(current);
+                current = "";
+            }
+            current = current.Length == 0 ? entry : current + "-" + entry;
+        }
+        bodies.Add(current);
+        var lines = new List<(WFPlayer, string)>();
+        foreach (string body in bodies)
+            lines.AddRange(ShowLines($"{ShowHeader}:{seed}:{body}"));
+        return lines;
+    }
+
+    // one line for every HUD player
+    private List<(WFPlayer, string)> ShowLines(string line)
+    {
+        var lines = new List<(WFPlayer, string)>();
+        foreach (WFPlayer p in GetAllPlayers())
+        {
+            if (listeners.ContainsKey(p.SteamId.m_SteamID))
+                lines.Add((p, line));
+        }
+        return lines;
+    }
+
+    private void SendAll(List<(WFPlayer, string)> lines)
+    {
+        foreach (var (p, line) in lines)
+            SendPlayerChatMessage(p, line);
+    }
+}
