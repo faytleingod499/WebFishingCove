@@ -5,7 +5,7 @@ using Cove.Server.Plugins;
 
 /// <summary>
 /// Fireworks: launchers are decorations of kind 5 ("launcher"), kept in the theme "fireworks" so they show in every theme.
-/// Each has an id and settings (16 numbers joined by '.', see FireworkFields), set by admins in the Wolfpark HUD's launcher
+/// Each has an id and settings (18 numbers joined by '.', see FireworkFields), set by admins in the Wolfpark HUD's launcher
 /// menu (it sends the hidden !fwset). A show is one chat line to every HUD player:
 ///     wpk:&lt;seed&gt;:&lt;entry&gt;-&lt;entry&gt;...     entry = id, or id_settings (so a just-saved launcher plays its new settings)
 ///     wpk:&lt;seed&gt;:stop                     stops a show
@@ -21,15 +21,15 @@ public partial class MapThemes
     private const string LauncherTheme = "fireworks";
     private const int MaxLaunchers = 40;
     private const string ShowHeader = "wpk";
-    private const int EffectBits = 0xFFFF;
+    private const long EffectBits = 0xFFFF;
 
     // (name, min, max, default) for each settings number, in order. The HUD has the same table.
-    private static readonly (string Name, int Min, int Max, int Default)[] FireworkFields =
+    private static readonly (string Name, long Min, long Max, long Default)[] FireworkFields =
     {
         ("version", 1, 1, 1),
         ("height", 8, 90, 32),          // meters the rocket climbs
         ("size", 2, 30, 10),            // burst radius in meters
-        ("shape", 0, 6, 0),             // peony, ring, willow, palm, heart, star, crossette
+        ("shape", 0, 35, 0),            // 0-6 peony, ring, willow, palm, heart, star, crossette; 7-32 letters A-Z; 33 wolf, 34 raccoon, 35 panda
         ("color", 0, 1000, 560),        // the color slider: below 60 white, then the hues
         ("colormode", 0, 3, 0),         // single, two colors, rainbow, random
         ("color2", 0, 1000, 120),
@@ -38,10 +38,12 @@ public partial class MapThemes
         ("spread", 0, 45, 10),          // degrees the rockets of a volley lean apart
         ("repeats", 1, 60, 5),          // volleys
         ("interval", 2, 100, 15),       // tenths of a second between volleys
-        ("delay", 0, 600, 0),           // tenths of a second after the show starts
+        ("delay", 0, 36000, 0),         // tenths of a second after the show starts (up to an hour)
         ("sparks", 20, 400, 140),       // sparks per burst
         ("burst", 8, 60, 25),           // tenths of a second a burst lasts
         ("inshows", 0, 1, 1),           // joins !fireworks and bought shows
+        ("shapemode", 0, 2, 0),         // 0 one shape, 1 the ticked shapes in turn, 2 a random one of the ticked shapes (none ticked: any)
+        ("shapeset", 0, 68719476735, 0), // checkboxes, one bit per shape number 0-35
     };
 
     private static readonly string DefaultFireworkSettings = string.Join(".", FireworkFields.Select(f => f.Default.ToString(CultureInfo.InvariantCulture)));
@@ -98,7 +100,7 @@ public partial class MapThemes
         for (int i = 0; i < FireworkFields.Length; i++)
         {
             var field = FireworkFields[i];
-            int value = i < parts.Length && int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)
+            long value = i < parts.Length && long.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out long v)
                 ? (field.Name == "effects"
                     // checkboxes: masked, never clamped (clamping a newer effect's bit would turn every effect on);
                     // bits this version doesn't know are kept for HUDs that do
@@ -110,11 +112,11 @@ public partial class MapThemes
         return string.Join(".", values);
     }
 
-    private static int SettingValue(string settings, string name)
+    private static long SettingValue(string settings, string name)
     {
         int index = Array.FindIndex(FireworkFields, f => f.Name == name);
         string[] parts = settings.Split('.');
-        return index >= 0 && index < parts.Length && int.TryParse(parts[index], out int v) ? v : FireworkFields[index].Default;
+        return index >= 0 && index < parts.Length && long.TryParse(parts[index], NumberStyles.Integer, CultureInfo.InvariantCulture, out long v) ? v : FireworkFields[index].Default;
     }
 
     // seconds a launcher's part of a show lasts: start delay, its volleys, the climb and the burst
