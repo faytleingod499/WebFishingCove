@@ -252,6 +252,8 @@ public partial class MapThemes : CovePlugin
             ulong id = player.SteamId.m_SteamID;
             listeners.Remove(id);
             fireworkListeners.Remove(id);
+            foreach (var show in activeShows)
+                show.Got.Remove(id);
             outbox.Remove(id);
             nextSend.Remove(id);
             lastBurst.Remove(id);
@@ -280,6 +282,7 @@ public partial class MapThemes : CovePlugin
         long theirs = args.Length > 0 && long.TryParse(args[0], out long r) ? r : -1;
         // the HUD's map protocol: 2 and up knows fireworks; an older HUD would show the show lines in its chat
         int protocol = args.Length > 1 && int.TryParse(args[1], out int p) ? p : 1;
+        var catchUp = new List<string>();
         lock (gate)
         {
             ulong id = player.SteamId.m_SteamID;
@@ -290,7 +293,12 @@ public partial class MapThemes : CovePlugin
                 fireworkListeners.Remove(id);
             if (theirs != revision)
                 Queue(id);
+            if (protocol >= 3)
+                catchUp = CatchUpLines(id, theirs <= 0);
         }
+        // a show is going: this HUD joined in the middle of it
+        foreach (string line in catchUp)
+            SendPlayerChatMessage(player, line);
     }
 
     // something changed: everyone with the HUD gets the new list

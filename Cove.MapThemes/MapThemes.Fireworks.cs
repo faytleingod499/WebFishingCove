@@ -9,6 +9,7 @@ using Cove.Server.Plugins;
 /// menu (it sends the hidden !fwset). A show is one chat line to every HUD player:
 ///     wpk:&lt;seed&gt;:&lt;entry&gt;-&lt;entry&gt;...     entry = id, or id_settings (so a just-saved launcher plays its new settings)
 ///     wpk:&lt;seed&gt;:stop                     stops a show
+///     wpk:&lt;seed&gt;:&lt;entries&gt;:&lt;tenths&gt;      the same show caught up for a HUD that joined late (protocol 3): tenths of a second since it started
 /// Every HUD builds the same show from the seed and each launcher's settings, so everyone sees the same rockets.
 ///
 /// Admin commands: !fireworks (all launchers that join shows), !fireworks stop, !fwfire &lt;id&gt; (one launcher now),
@@ -50,6 +51,19 @@ public partial class MapThemes
 
     private int nextDecorationId;
     private long showEndsAt; // Environment.TickCount64 when the running show is over
+
+    // Shows that are going, so a player who joins (or rejoins after a crash) in the middle gets the show caught up:
+    // the same line with the tenths of a second since it started added, which a HUD with protocol 3 plays from there.
+    private sealed class ActiveShow
+    {
+        public int Seed;
+        public long Start;
+        public long End;
+        public List<string> Bodies = new();
+        public HashSet<ulong> Got = new();
+    }
+
+    private readonly List<ActiveShow> activeShows = new();
     private readonly Random showRandom = new();
 
     private void InitFireworks()
@@ -139,6 +153,7 @@ public partial class MapThemes
             lock (gate)
             {
                 showEndsAt = 0;
+                activeShows.Clear();
                 stopLines = ShowLines($"{ShowHeader}:{showRandom.Next(1, int.MaxValue)}:stop");
             }
             SendAll(stopLines);
@@ -266,6 +281,32 @@ public partial class MapThemes
         var lines = new List<(WFPlayer, string)>();
         foreach (string body in bodies)
             lines.AddRange(ShowLines($"{ShowHeader}:{seed}:{body}"));
+        long now = Environment.TickCount64;
+        activeShows.RemoveAll(a => a.End <= now);
+        var active = new ActiveShow { Seed = seed, Start = now, End = now + (long)(seconds * 1000), Bodies = bodies };
+        foreach (var (p, _) in lines)
+            active.Got.Add(p.SteamId.m_SteamID);
+        activeShows.Add(active);
+        return lines;
+    }
+
+    // the lines that catch a HUD up on the shows going now (called under the plugin lock; send them after it).
+    // fresh: the HUD says it has no map list, i.e. it has just started (a rejoin after a crash), so it gets them
+    // even if this server thinks it already did; the HUD ignores a show it already has.
+    private List<string> CatchUpLines(ulong id, bool fresh)
+    {
+        var lines = new List<string>();
+        long now = Environment.TickCount64;
+        activeShows.RemoveAll(a => a.End <= now);
+        foreach (var show in activeShows)
+        {
+            if (!fresh && show.Got.Contains(id))
+                continue;
+            show.Got.Add(id);
+            long tenths = (now - show.Start) / 100;
+            foreach (string body in show.Bodies)
+                lines.Add($"{ShowHeader}:{show.Seed}:{body}:{tenths}");
+        }
         return lines;
     }
 
