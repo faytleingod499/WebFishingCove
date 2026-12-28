@@ -301,42 +301,7 @@ namespace Cove.Server
                     {
                         var player = AllPlayers.Find(p => p.SteamId == userChanged);
                         if (player != null)
-                        {
-                            AllPlayers.Remove(player);
-                            GuardLog($"LEFT      {player.SteamId.m_SteamID} ({GuardSafe(player.Username, 40)})");
-                            GuardWriteTally(player.SteamId.m_SteamID, "this visit");
-                            allActors.Remove(player); // players are actors too, leaving them here leaked an entry per join
-                            Log($"[{player.FisherID}] {player.Username} left. [{AllPlayers.Count}/{MaxPlayers}]");
-
-                            Dictionary<string, object> leftPacket = new();
-                            leftPacket["type"] = "user_left_weblobby";
-                            leftPacket["user_id"] = (long)player.SteamId.m_SteamID;
-                            leftPacket["reason"] = (int)0;
-                            sendPacketToPlayers(leftPacket);
-
-                            SteamNetworkingMessages.CloseSessionWithUser(ref player.identity);
-                            updatePlayercount();
-
-                            // tell all plugins that the player left
-                            foreach (var plugin in loadedPlugins.ToList())
-                                SafePluginCall(plugin, () => plugin.plugin.onPlayerLeave(player));
-
-                            // find the previous player and update their state
-                            var previousPlayer = PreviousPlayers.Find(p => p.SteamId == player.SteamId);
-                            if (previousPlayer != null)
-                            {
-                                previousPlayer.leftTimestamp = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                                previousPlayer.State = PlayerState.Left;
-                            }
-                            else
-                            {
-                                // if the player is not in the previous players list, add them
-                                var p = PreviousPlayer.FromWFPlayer(player);
-                                PreviousPlayers.Add(p);
-                                p.leftTimestamp = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                                p.State = PlayerState.Left;
-                            }
-                        }
+                            PlayerLeftLobby(player);
                     }
                 }
             }));
@@ -392,12 +357,23 @@ namespace Cove.Server
                     // man i dont fucking know anymore
                     if (String.Compare("$weblobby_join_request", lobbyMessage) == 0 || lobbyMessage.Trim() == "$weblobby_join_request")
                     {
-                        if (AllPlayers.Contains(AllPlayers.Find(p => p.SteamId == userId)))
+                        var listed = AllPlayers.Find(p => p.SteamId == userId);
+                        if (listed != null)
                         {
-                            sendWebLobbyPacket(userId);
-                            //Log("User: " + userId + " is already in the lobby!");
-                            //Log("If player is stuck on loading screen please tell me (Meepso)");
-                            return;
+                            // A game repeats its join request about once a second until it hears back, so a request
+                            // shortly after the accept is just a repeat: answer it again. A request long after the
+                            // accept means the player is joining again and their earlier leave never reached us
+                            // (it happened to Raykin on 2026-12-27: "asking to join" forever, because the old code
+                            // only re-sent the member list and never the accept). Drop the stale entry and accept anew.
+                            if (acceptedAt.TryGetValue(userId.m_SteamID, out long acceptedTick) && Environment.TickCount64 - acceptedTick < 30000)
+                            {
+                                sendWebLobbyPacket(userId);
+                                var againData = Encoding.UTF8.GetBytes($"$weblobby_request_accepted-{userId.m_SteamID}");
+                                SteamMatchmaking.SendLobbyChatMsg(new CSteamID(callback.m_ulSteamIDLobby), againData, againData.Count());
+                                return;
+                            }
+                            GuardLog($"STALE     {userId.m_SteamID} ({GuardSafe(listed.Username, 40)}): asked to join while still listed from an earlier visit (its leave was never reported); old entry removed");
+                            PlayerLeftLobby(listed);
                         }
 
                         // check if the user is banned 
@@ -430,6 +406,7 @@ namespace Cove.Server
                         // make the player a wfplayer
                         WFPlayer player = new WFPlayer(userId, new SteamNetworkingIdentity());
                         AllPlayers.Add(player);
+                        acceptedAt[userId.m_SteamID] = Environment.TickCount64;
                         GuardLog($"ACCEPTED  {userId.m_SteamID} ({GuardSafe(player.Username, 40)}): lobby join accepted (the welcome message only follows when their game finishes joining)");
                         
                         // if there is already a player with the same FisherID, remove them from the previous players list to prevent duplicates
@@ -823,5 +800,48 @@ namespace Cove.Server
         }
         
         
+        // Everything that happens when a player leaves the lobby. Also used when a player asks to join again
+        // while the server still lists them from an earlier visit whose leave Steam never reported.
+        // When each player's join was last accepted (Environment.TickCount64), to tell a repeated join request from a rejoin.
+        private readonly Dictionary<ulong, long> acceptedAt = new();
+
+        private void PlayerLeftLobby(WFPlayer player)
+        {
+            AllPlayers.Remove(player);
+            GuardLog($"LEFT      {player.SteamId.m_SteamID} ({GuardSafe(player.Username, 40)})");
+            GuardWriteTally(player.SteamId.m_SteamID, "this visit");
+            allActors.Remove(player); // players are actors too, leaving them here leaked an entry per join
+            Log($"[{player.FisherID}] {player.Username} left. [{AllPlayers.Count}/{MaxPlayers}]");
+
+            Dictionary<string, object> leftPacket = new();
+            leftPacket["type"] = "user_left_weblobby";
+            leftPacket["user_id"] = (long)player.SteamId.m_SteamID;
+            leftPacket["reason"] = (int)0;
+            sendPacketToPlayers(leftPacket);
+
+            SteamNetworkingMessages.CloseSessionWithUser(ref player.identity);
+            updatePlayercount();
+
+            // tell all plugins that the player left
+            foreach (var plugin in loadedPlugins.ToList())
+                SafePluginCall(plugin, () => plugin.plugin.onPlayerLeave(player));
+
+            // find the previous player and update their state
+            var previousPlayer = PreviousPlayers.Find(p => p.SteamId == player.SteamId);
+            if (previousPlayer != null)
+            {
+                previousPlayer.leftTimestamp = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                previousPlayer.State = PlayerState.Left;
+            }
+            else
+            {
+                // if the player is not in the previous players list, add them
+                var p = PreviousPlayer.FromWFPlayer(player);
+                PreviousPlayers.Add(p);
+                p.leftTimestamp = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                p.State = PlayerState.Left;
+            }
+        }
+
     }
 }
