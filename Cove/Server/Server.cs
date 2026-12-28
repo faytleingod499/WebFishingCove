@@ -360,16 +360,15 @@ namespace Cove.Server
                         var listed = AllPlayers.Find(p => p.SteamId == userId);
                         if (listed != null)
                         {
-                            // A game repeats its join request about once a second until it hears back, so a request
-                            // shortly after the accept is just a repeat: answer it again. A request long after the
-                            // accept means the player is joining again and their earlier leave never reached us
-                            // (it happened to Raykin on 2026-12-27: "asking to join" forever, because the old code
-                            // only re-sent the member list and never the accept). Drop the stale entry and accept anew.
+                            // A game repeats its join request about once a second until the accept reaches it, so a
+                            // request shortly after the accept is just a repeat: send the member list only, as before.
+                            // (Do NOT send the accept again: each accept makes the game restart its connection to the
+                            // server, which slowed every join down, 2026-12-27.) A request long after the accept means
+                            // the player is joining again and their earlier leave never reached us (Raykin, 2026-12-27:
+                            // "asking to join" forever). Drop the stale entry and accept anew.
                             if (acceptedAt.TryGetValue(userId.m_SteamID, out long acceptedTick) && Environment.TickCount64 - acceptedTick < 30000)
                             {
                                 sendWebLobbyPacket(userId);
-                                var againData = Encoding.UTF8.GetBytes($"$weblobby_request_accepted-{userId.m_SteamID}");
-                                SteamMatchmaking.SendLobbyChatMsg(new CSteamID(callback.m_ulSteamIDLobby), againData, againData.Count());
                                 return;
                             }
                             GuardLog($"STALE     {userId.m_SteamID} ({GuardSafe(listed.Username, 40)}): asked to join while still listed from an earlier visit (its leave was never reported); old entry removed");
