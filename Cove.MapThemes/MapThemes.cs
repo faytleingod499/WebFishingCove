@@ -217,6 +217,7 @@ public partial class MapThemes : CovePlugin
 
         InitFireworks();
         InitPresets();
+        InitLayouts();
     }
 
     public override void onEnd()
@@ -278,6 +279,7 @@ public partial class MapThemes : CovePlugin
                     }
                 }
                 CheckPresetFile(now);
+                CheckLayoutFile(now);
                 due = SendQueued(now);
             }
             // Sent OUTSIDE our lock. Sending takes the server's state lock, and the network thread holds that lock while it
