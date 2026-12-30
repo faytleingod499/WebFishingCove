@@ -7,25 +7,36 @@ using Cove.Server.Plugins;
 using Steamworks;
 
 /// <summary>
-/// Seasonal map decorations (Christmas trees, snowmen, presents, candy canes) and snowfall, shown by the Wolfpark HUD.
+/// Seasonal map themes: decorations, falling snow or other particles, a snow blanket and a sky tint, shown by the Wolfpark HUD.
+/// Themes: winter, christmas, halloween, valentines, newyears, fourthofjuly, spring, summer, fall, easter. One is on at a time
+/// (by its dates when the setting is "auto"; when dates overlap the shortest range wins). Every theme has the same options,
+/// so a summer theme can have snow if you want:  dates, snowfall, snow_cover, particles, sky.
 ///
 /// Admin commands:
-///   !maptheme                        says which theme is on
-///   !maptheme off|winter|christmas|auto
-///   !mapadd <kind> [size %]          puts a decoration in front of you (tree, smalltree, snowman, present, candycane)
+///   !maptheme                        says which theme is on and lists the themes
+///   !maptheme <name>|off|auto
+///   !mapset                          lists the themes and options
+///   !mapset <theme>                  shows that theme's options
+///   !mapset <theme> <option> <value> changes one: dates (12-01 to 01-06, several separated by commas, easter-14 to easter+1,
+///                                    or none), snowfall on|off, snow_cover on|off, particles none|leaves|petals|confetti|
+///                                    fireflies|hearts|embers, sky (a color like e9eef2, or off)
+///   !mapadd <kind> [size %]          puts a decoration in front of you (kinds: see KindByName; any kind works in any theme)
 ///   !mapremove                       removes the decoration nearest to you (within 6 m)
 ///   !mapundo                         removes the last decoration that was added
-///   !maplist                         counts what the shown theme has
+///   !maplist                         counts what the shown theme has and shows its options
 ///   !mapclear all                    removes every decoration of the shown theme
-///   !mapsnow on|off                  the snow blanket on every surface that faces up (winter and christmas)
-/// Each theme keeps its own decorations, so switching from christmas to off and back brings the trees back.
-/// "auto" picks the theme by the server's date (see christmas_dates and winter_dates in mapthemes.txt).
+///   !mapsnow on|off                  the snow blanket of the shown theme (same as !mapset <shown theme> snow_cover)
+/// Each theme keeps its own decorations and options in mapthemes.txt, so switching themes and back brings everything back.
 ///
 /// How the HUD gets it (no per-player Steam lobby data, which is only about 8 KB for everything):
 ///   lobby data  wp_map = 1          only says "this server has map themes"
-///   HUD -> us   !wpmap <revision>   hidden hello, after arriving and every 5 minutes
-///   us -> HUD   chat lines sent only to that player:  wpm:<rev>:<part>:<parts>:<theme>:<snow>:<items>
-///               snow = 0 none, 1 snowfall, 2 snowfall and the snow blanket (HUD 1.22.0+; 1.21.0 shows no snowfall for 2)
+///   HUD -> us   !wpmap <revision> <protocol>   hidden hello, after arriving and every 5 minutes
+///   us -> HUD   chat lines sent only to that player. HUDs with protocol 4 get
+///                 wpn:<rev>:<part>:<parts>:<theme>:<flags>:<sky>:<items>
+///                 flags = 1 snowfall + 2 snow blanket + 4 * particles number (0 none, 1 leaves, 2 petals, 3 confetti,
+///                 4 fireflies, 5 hearts, 6 embers); sky = 6 hex digits or 0 for none
+///               older HUDs get the old line  wpm:<rev>:<part>:<parts>:<theme>:<snow>:<items>  with only winter and christmas
+///               (theme 1 and 2, snow 0 none, 1 snowfall, 2 snowfall and blanket) and the first five decoration kinds
 ///               items = kind,x,y,z,rotation,size;...  (x y z in tenths of a meter, rotation in degrees, size in %)
 ///               Digits, commas and colons only: the game's swear filter works on words and removes [ and ].
 /// The game takes at most about 11 chat lines at once from one sender and then one every 1.5 s, so the lines are paced.
@@ -34,6 +45,7 @@ public partial class MapThemes : CovePlugin
 {
     private const string FileName = "mapthemes.txt";
     private const string LineHeader = "wpm";
+    private const string ModernHeader = "wpn";
     private const int MaxLineChars = 440;          // the game cuts chat lines at 512 and Cove splits at its own size
     private const int MaxPerTheme = 150;
     private const int BurstLines = 3;              // sent at once, then one every PaceMs
@@ -41,8 +53,49 @@ public partial class MapThemes : CovePlugin
     private const long BurstEveryMs = 15_000;
     private const float RemoveRadius = 6f;
 
-    private static readonly string[] ThemeNames = { "off", "winter", "christmas" };
-    private static readonly bool[] ThemeSnow = { false, true, true };
+    private static readonly string[] ThemeNames =
+        { "off", "winter", "christmas", "halloween", "valentines", "newyears", "fourthofjuly", "spring", "summer", "fall", "easter" };
+    private static readonly string[] ParticleNames = { "none", "leaves", "petals", "confetti", "fireflies", "hearts", "embers" };
+    private static readonly string[] OptionNames = { "dates", "snowfall", "snow_cover", "particles", "sky" };
+
+    // what every theme can be set to; a theme starts with these (set in mapthemes.txt or with !mapset)
+    private class ThemeConfig
+    {
+        public string Dates = "";
+        public bool Snowfall;
+        public bool SnowCover;
+        public string Particles = "none";
+        public string Sky = "";                   // 6 hex digits, or empty for the game's own sky
+    }
+
+    private static ThemeConfig DefaultConfig(string name) => name switch
+    {
+        "winter" => new ThemeConfig { Dates = "", Snowfall = true, SnowCover = true, Sky = "e9eef2" },
+        "christmas" => new ThemeConfig { Dates = "12-01 to 01-06", Snowfall = true, SnowCover = true, Sky = "e9eef2" },
+        "halloween" => new ThemeConfig { Dates = "10-15 to 11-01", Particles = "embers", Sky = "8a6a9a" },
+        "valentines" => new ThemeConfig { Dates = "02-07 to 02-15", Particles = "hearts", Sky = "f2c4d4" },
+        "newyears" => new ThemeConfig { Dates = "12-30 to 01-02", Particles = "confetti" },
+        "fourthofjuly" => new ThemeConfig { Dates = "07-01 to 07-05", Particles = "confetti" },
+        "spring" => new ThemeConfig { Dates = "03-20 to 06-20", Particles = "petals" },
+        "summer" => new ThemeConfig { Dates = "06-21 to 09-22" },
+        "fall" => new ThemeConfig { Dates = "09-23 to 11-30", Particles = "leaves", Sky = "e3b27a" },
+        "easter" => new ThemeConfig { Dates = "easter-14 to easter+1", Particles = "petals" },
+        _ => new ThemeConfig(),
+    };
+
+    // other spellings people will type
+    private static string NormalizeTheme(string name)
+    {
+        string n = name.Trim().ToLowerInvariant().Replace("-", "").Replace("_", "").Replace(" ", "");
+        return n switch
+        {
+            "valentine" or "valentinesday" or "valentines" => "valentines",
+            "newyear" or "newyears" or "newyearseve" => "newyears",
+            "fourthofjuly" or "4thofjuly" or "july4" or "july4th" or "fourth" or "independenceday" => "fourthofjuly",
+            "autumn" or "fall" => "fall",
+            _ => n,
+        };
+    }
 
     // kind code -> name, and how far in front of the admin it goes at 100 % (meters)
     private static readonly Dictionary<string, (int Code, int Size)> KindByName = new()
@@ -62,6 +115,7 @@ public partial class MapThemes : CovePlugin
     {
         [1] = 2.6f, [2] = 1.6f, [3] = 1.2f, [4] = 1.2f, [5] = 1.6f,
     };
+    private static string KindList => string.Join(", ", KindByName.Keys);
 
     private class Decoration
     {
@@ -77,10 +131,16 @@ public partial class MapThemes : CovePlugin
 
     private readonly object gate = new();
     private readonly List<Decoration> decorations = new();
-    private string themeSetting = "auto";          // what the file says: off, winter, christmas or auto
-    private string christmasDates = "12-01 to 01-06";
-    private string winterDates = "";
-    private bool snowCover = true;                 // the snow blanket in themes that have snow
+    private string themeSetting = "auto";          // what the file says: off, a theme name or auto
+    private Dictionary<string, ThemeConfig> configs = NewConfigs();
+    private static Dictionary<string, ThemeConfig> NewConfigs()
+    {
+        var all = new Dictionary<string, ThemeConfig>();
+        foreach (string name in ThemeNames.Skip(1))
+            all[name] = DefaultConfig(name);
+        return all;
+    }
+    private ThemeConfig ShownConfig => configs.TryGetValue(shownTheme, out var c) ? c : new ThemeConfig();
     private string shownTheme = "off";
     private long revision;
 
@@ -91,6 +151,7 @@ public partial class MapThemes : CovePlugin
 
     // players whose HUD said hello: Steam ID -> the revision they have
     private readonly Dictionary<ulong, long> listeners = new();
+    private readonly Dictionary<ulong, int> protocols = new(); // the HUD's map protocol, to pick the line format
     private readonly HashSet<ulong> fireworkListeners = new(); // HUDs new enough to take the wpk show lines (hello "!wpmap <rev> 2")
     // lines waiting to go to a player, and when the next one may go
     private readonly Dictionary<ulong, Queue<string>> outbox = new();
@@ -123,11 +184,15 @@ public partial class MapThemes : CovePlugin
         SetCommandDescription("wpmap", "Used by the Wolfpark HUD to get the map decorations");
 
         RegisterCommand("maptheme", (player, args) => Safe(player, () => OnTheme(player, args)));
-        SetCommandDescription("maptheme", "Shows or sets the map theme: off, winter, christmas or auto");
+        SetCommandDescription("maptheme", "Shows or sets the map theme: off, auto or a theme name (winter, christmas, halloween, valentines, newyears, fourthofjuly, spring, summer, fall, easter)");
         SetCommandAccess("maptheme", CommandAccess.Admin);
 
+        RegisterCommand("mapset", (player, args) => Safe(player, () => OnSet(player, args)));
+        SetCommandDescription("mapset", "Shows or changes a theme's options: !mapset <theme> <dates|snowfall|snow_cover|particles|sky> <value>");
+        SetCommandAccess("mapset", CommandAccess.Admin);
+
         RegisterCommand("mapadd", (player, args) => Safe(player, () => OnAdd(player, args)));
-        SetCommandDescription("mapadd", "Puts a decoration in front of you: tree, smalltree, snowman, present, candycane or launcher, then size % (optional)");
+        SetCommandDescription("mapadd", "Puts a decoration in front of you (!mapadd with no kind lists them), then size % (optional)");
         SetCommandAccess("mapadd", CommandAccess.Admin);
 
         RegisterCommand("mapremove", (player, args) => Safe(player, () => OnRemove(player)));
@@ -143,7 +208,7 @@ public partial class MapThemes : CovePlugin
         SetCommandAccess("maplist", CommandAccess.Admin);
 
         RegisterCommand("mapsnow", (player, args) => Safe(player, () => OnSnow(player, args)));
-        SetCommandDescription("mapsnow", "Turns the snow blanket on or off (winter and christmas themes)");
+        SetCommandDescription("mapsnow", "Turns the snow blanket of the shown theme on or off");
         SetCommandAccess("mapsnow", CommandAccess.Admin);
 
         RegisterCommand("mapclear", (player, args) => Safe(player, () => OnClear(player, args)));
@@ -252,6 +317,7 @@ public partial class MapThemes : CovePlugin
             ulong id = player.SteamId.m_SteamID;
             listeners.Remove(id);
             fireworkListeners.Remove(id);
+            protocols.Remove(id);
             foreach (var show in activeShows)
                 show.Got.Remove(id);
             outbox.Remove(id);
@@ -287,6 +353,7 @@ public partial class MapThemes : CovePlugin
         {
             ulong id = player.SteamId.m_SteamID;
             listeners[id] = theirs;
+            protocols[id] = protocol;
             if (protocol >= 2)
                 fireworkListeners.Add(id);
             else
@@ -311,22 +378,41 @@ public partial class MapThemes : CovePlugin
 
     private void Queue(ulong id)
     {
-        var lines = new Queue<string>(BuildLines());
+        var lines = new Queue<string>(BuildLines(protocols.TryGetValue(id, out int proto) ? proto : 1));
         outbox[id] = lines; // an older list still waiting is replaced: only the newest matters
         listeners[id] = revision;
     }
 
-    private List<string> BuildLines()
+    private List<string> BuildLines(int protocol)
     {
         int theme = Array.IndexOf(ThemeNames, shownTheme);
         if (theme < 0)
             theme = 0;
-        int snow = ThemeSnow[theme] ? (snowCover ? 2 : 1) : 0;
+        ThemeConfig cfg = ShownConfig;
+        bool modern = protocol >= 4;
+        int snow = 0;
+        string flags = "0";
+        string sky = "0";
+        if (modern)
+        {
+            int particles = Math.Max(0, Array.IndexOf(ParticleNames, cfg.Particles));
+            flags = ((cfg.Snowfall ? 1 : 0) | (cfg.SnowCover ? 2 : 0) | (particles << 2)).ToString(CultureInfo.InvariantCulture);
+            sky = cfg.Sky == "" ? "0" : cfg.Sky;
+        }
+        else
+        {
+            // an older HUD only knows winter and christmas (themes 1 and 2) and snow
+            if (theme > 2)
+                theme = 0;
+            snow = theme > 0 && cfg.Snowfall ? (cfg.SnowCover ? 2 : 1) : 0;
+        }
         var items = new List<string>();
         foreach (Decoration d in decorations)
         {
             // fireworks launchers are shown whatever the theme
             if (d.Theme != shownTheme && !d.IsLauncher)
+                continue;
+            if (!modern && theme == 0 && !d.IsLauncher)
                 continue;
             string item = string.Join(",",
                 d.Kind.ToString(CultureInfo.InvariantCulture),
@@ -357,7 +443,9 @@ public partial class MapThemes : CovePlugin
 
         var lines = new List<string>();
         for (int i = 0; i < bodies.Count; i++)
-            lines.Add($"{LineHeader}:{revision}:{i + 1}:{bodies.Count}:{theme}:{snow}:{bodies[i]}");
+            lines.Add(modern
+                ? $"{ModernHeader}:{revision}:{i + 1}:{bodies.Count}:{theme}:{flags}:{sky}:{bodies[i]}"
+                : $"{LineHeader}:{revision}:{i + 1}:{bodies.Count}:{theme}:{snow}:{bodies[i]}");
         return lines;
     }
 
@@ -407,16 +495,19 @@ public partial class MapThemes : CovePlugin
     {
         lock (gate)
         {
+            string names = string.Join(", ", ThemeNames.Skip(1));
             if (args.Length == 0)
             {
-                string how = themeSetting == "auto" ? $" (auto, by date; christmas {christmasDates})" : "";
-                SendPlayerChatMessage(player, $"Map theme: {shownTheme}{how}. Use !maptheme off, winter, christmas or auto.");
+                string how = themeSetting == "auto" ? " (auto, by date)" : "";
+                SendPlayerChatMessage(player, $"Map theme: {shownTheme}{how}. Use !maptheme off, auto or one of: {names}.");
                 return;
             }
             string wanted = args[0].Trim().ToLowerInvariant();
+            if (wanted != "auto" && wanted != "off")
+                wanted = NormalizeTheme(wanted);
             if (wanted != "auto" && Array.IndexOf(ThemeNames, wanted) < 0)
             {
-                SendPlayerChatMessage(player, "Usage: !maptheme off, winter, christmas or auto");
+                SendPlayerChatMessage(player, $"Usage: !maptheme off, auto or one of: {names}");
                 return;
             }
             themeSetting = wanted;
@@ -432,11 +523,123 @@ public partial class MapThemes : CovePlugin
         }
     }
 
+    private string DescribeConfig(string theme)
+    {
+        ThemeConfig c = configs[theme];
+        int count = decorations.Count(d => d.Theme == theme);
+        return $"{theme}: dates {(c.Dates == "" ? "none" : c.Dates)}, snowfall {(c.Snowfall ? "on" : "off")}, snow_cover {(c.SnowCover ? "on" : "off")}, particles {c.Particles}, sky {(c.Sky == "" ? "off" : c.Sky)}, {count} decoration(s)";
+    }
+
+    private void OnSet(WFPlayer player, string[] args)
+    {
+        lock (gate)
+        {
+            if (args.Length == 0)
+            {
+                SendPlayerChatMessage(player, $"Themes: {string.Join(", ", ThemeNames.Skip(1))}. Options: dates, snowfall (on/off), snow_cover (on/off), particles ({string.Join("/", ParticleNames)}), sky (a color like e9eef2, or off). Use !mapset <theme> to see one, !mapset <theme> <option> <value> to change it.");
+                return;
+            }
+            string theme = NormalizeTheme(args[0]);
+            if (!configs.ContainsKey(theme))
+            {
+                SendPlayerChatMessage(player, $"There is no theme '{args[0]}'. Themes: {string.Join(", ", ThemeNames.Skip(1))}.");
+                return;
+            }
+            if (args.Length == 1)
+            {
+                SendPlayerChatMessage(player, DescribeConfig(theme));
+                return;
+            }
+            string option = args[1].Trim().ToLowerInvariant().Replace("-", "_");
+            if (option == "snow") option = "snowfall";
+            if (option == "cover" || option == "snowcover") option = "snow_cover";
+            if (Array.IndexOf(OptionNames, option) < 0)
+            {
+                SendPlayerChatMessage(player, $"Options: {string.Join(", ", OptionNames)}.");
+                return;
+            }
+            string value = string.Join(" ", args.Skip(2)).Trim();
+            if (value == "")
+            {
+                SendPlayerChatMessage(player, DescribeConfig(theme));
+                return;
+            }
+            if (!TrySetOption(configs[theme], option, value, out string error))
+            {
+                SendPlayerChatMessage(player, error);
+                return;
+            }
+            string before = shownTheme;
+            SaveFile();
+            shownTheme = PickTheme(DateTime.Now);
+            Changed();
+            SendPlayerChatMessage(player, DescribeConfig(theme) + (shownTheme != before ? $". Now showing {shownTheme}." : "."));
+            Log($"Map Themes: {player.Username} set {theme} {option} = {value}.");
+        }
+    }
+
+    // changes one option of a theme; error says what is wrong
+    private static bool TrySetOption(ThemeConfig c, string option, string value, out string error)
+    {
+        error = "";
+        string v = value.Trim().ToLowerInvariant();
+        switch (option)
+        {
+            case "dates":
+                if (v is "none" or "never" or "off" or "-")
+                {
+                    c.Dates = "";
+                    return true;
+                }
+                if (!TryParseRanges(v, DateTime.Now.Year, out _))
+                {
+                    error = "Dates look like 12-01 to 01-06 (month-day, both days count). Several ranges go with commas, and easter-14 to easter+1 follows Easter. Use none for never.";
+                    return false;
+                }
+                c.Dates = v;
+                return true;
+            case "snowfall":
+            case "snow_cover":
+                if (v is not ("on" or "off" or "yes" or "no" or "true" or "false"))
+                {
+                    error = $"{option} is on or off.";
+                    return false;
+                }
+                bool on = v is "on" or "yes" or "true";
+                if (option == "snowfall") c.Snowfall = on; else c.SnowCover = on;
+                return true;
+            case "particles":
+                if (Array.IndexOf(ParticleNames, v) < 0)
+                {
+                    error = $"particles is one of: {string.Join(", ", ParticleNames)}.";
+                    return false;
+                }
+                c.Particles = v;
+                return true;
+            case "sky":
+                if (v is "off" or "none" or "default")
+                {
+                    c.Sky = "";
+                    return true;
+                }
+                v = v.TrimStart('#');
+                if (v.Length != 6 || !v.All(Uri.IsHexDigit))
+                {
+                    error = "sky is a color of 6 hex digits like e9eef2, or off for the game's own sky.";
+                    return false;
+                }
+                c.Sky = v;
+                return true;
+        }
+        error = "Unknown option.";
+        return false;
+    }
+
     private void OnAdd(WFPlayer player, string[] args)
     {
         if (args.Length == 0 || !KindByName.TryGetValue(args[0].Trim().ToLowerInvariant(), out var kind))
         {
-            SendPlayerChatMessage(player, "Usage: !mapadd tree, smalltree, snowman, present, candycane or launcher, then size % (optional, 25-300)");
+            SendPlayerChatMessage(player, $"Usage: !mapadd <kind> [size %, 25-300]. Kinds: {KindList}");
             return;
         }
         int size = kind.Size;
@@ -458,7 +661,7 @@ public partial class MapThemes : CovePlugin
             }
             if (!launcher && shownTheme == "off")
             {
-                SendPlayerChatMessage(player, "No theme is on. Turn one on first, like !maptheme christmas.");
+                SendPlayerChatMessage(player, "No theme is on. Turn one on first, like !maptheme christmas (or !maptheme auto).");
                 return;
             }
             if (!launcher && decorations.Count(d => d.Theme == shownTheme) >= MaxPerTheme)
@@ -557,7 +760,8 @@ public partial class MapThemes : CovePlugin
                 ? "no decorations"
                 : string.Join(", ", mine.GroupBy(d => d.Kind).Select(g => $"{g.Count()} {KindNames[g.Key]}"));
             int launchers = decorations.Count(d => d.IsLauncher);
-            SendPlayerChatMessage(player, $"Map theme {shownTheme} (setting: {themeSetting}, snow blanket {(snowCover ? "on" : "off")}): {counts}. Fireworks launchers: {launchers}. HUD players: {listeners.Count}.");
+            string cfg = shownTheme == "off" ? "" : " " + DescribeConfig(shownTheme) + ".";
+            SendPlayerChatMessage(player, $"Map theme {shownTheme} (setting: {themeSetting}): {counts}. Fireworks launchers: {launchers}. HUD players: {listeners.Count}.{cfg}");
         }
     }
 
@@ -565,19 +769,25 @@ public partial class MapThemes : CovePlugin
     {
         lock (gate)
         {
+            if (shownTheme == "off")
+            {
+                SendPlayerChatMessage(player, "No theme is on, so there is no snow blanket. Use !mapset <theme> snow_cover on|off to set one theme's.");
+                return;
+            }
+            ThemeConfig cfg = ShownConfig;
             string wanted = args.Length > 0 ? args[0].Trim().ToLowerInvariant() : "";
             if (wanted != "on" && wanted != "off")
             {
-                SendPlayerChatMessage(player, $"The snow blanket is {(snowCover ? "on" : "off")}. Use !mapsnow on or !mapsnow off.");
+                SendPlayerChatMessage(player, $"The snow blanket of {shownTheme} is {(cfg.SnowCover ? "on" : "off")}. Use !mapsnow on or !mapsnow off.");
                 return;
             }
-            snowCover = wanted == "on";
+            cfg.SnowCover = wanted == "on";
             SaveFile();
             Changed();
-            SendPlayerChatMessage(player, snowCover
-                ? "Snow blanket on: every surface that faces up gets snow in the winter and christmas themes."
-                : "Snow blanket off: only the falling snow stays.");
-            Log($"Map Themes: {player.Username} turned the snow blanket {wanted}.");
+            SendPlayerChatMessage(player, cfg.SnowCover
+                ? $"Snow blanket on in {shownTheme}: every surface that faces up gets snow."
+                : $"Snow blanket off in {shownTheme}.");
+            Log($"Map Themes: {player.Username} turned the {shownTheme} snow blanket {wanted}.");
         }
     }
 
@@ -616,29 +826,70 @@ public partial class MapThemes : CovePlugin
     {
         if (themeSetting != "auto")
             return themeSetting;
-        if (InDates(christmasDates, today))
-            return "christmas";
-        if (InDates(winterDates, today))
-            return "winter";
-        return "off";
+        // of the themes whose dates include today the one with the shortest range wins (so new years beats christmas
+        // and halloween beats fall); the same length: the earlier in the theme list
+        string best = "off";
+        int bestSpan = int.MaxValue;
+        foreach (string name in ThemeNames.Skip(1))
+        {
+            if (!configs.TryGetValue(name, out ThemeConfig? c) || !TryParseRanges(c.Dates, today.Year, out var ranges))
+                continue;
+            int now = today.Month * 100 + today.Day;
+            foreach (var (lo, hi) in ranges)
+            {
+                bool inside = lo <= hi ? now >= lo && now <= hi : now >= lo || now <= hi;
+                int span = SpanDays(lo, hi);
+                if (inside && span < bestSpan)
+                {
+                    best = name;
+                    bestSpan = span;
+                }
+            }
+        }
+        return best;
     }
 
-    // "12-01 to 01-06" (month-day, both days count; may wrap over the new year). Empty or unreadable = never.
-    private static bool InDates(string range, DateTime today)
+    private static readonly int[] DaysBefore = { 0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+
+    private static int SpanDays(int lo, int hi)
     {
-        if (string.IsNullOrWhiteSpace(range))
-            return false;
-        string[] parts = range.ToLowerInvariant().Split(new[] { "to" }, StringSplitOptions.TrimEntries);
-        if (parts.Length != 2 || !TryMonthDay(parts[0], out int from) || !TryMonthDay(parts[1], out int to))
-            return false;
-        int now = today.Month * 100 + today.Day;
-        return from <= to ? now >= from && now <= to : now >= from || now <= to;
+        int a = DaysBefore[lo / 100] + lo % 100;
+        int b = DaysBefore[hi / 100] + hi % 100;
+        return b >= a ? b - a + 1 : 365 - a + b + 1;
     }
 
-    private static bool TryMonthDay(string text, out int value)
+    // "12-01 to 01-06" (month-day, both days count; may wrap over the new year), several ranges separated by commas,
+    // and easter, easter-14, easter+1 for a day that follows Easter. Empty = never; unreadable = false.
+    private static bool TryParseRanges(string text, int year, out List<(int From, int To)> ranges)
+    {
+        ranges = new List<(int, int)>();
+        if (string.IsNullOrWhiteSpace(text))
+            return true;
+        foreach (string part in text.ToLowerInvariant().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string[] ends = part.Split(" to ", StringSplitOptions.TrimEntries);
+            if (ends.Length != 2 || !TryMonthDay(ends[0], year, out int lo) || !TryMonthDay(ends[1], year, out int hi))
+                return false;
+            ranges.Add((lo, hi));
+        }
+        return true;
+    }
+
+    private static bool TryMonthDay(string text, int year, out int value)
     {
         value = 0;
-        string[] bits = text.Trim().Split('-');
+        text = text.Trim();
+        if (text.StartsWith("easter"))
+        {
+            string rest = text.Substring(6).Trim();
+            int offset = 0;
+            if (rest != "" && (!int.TryParse(rest, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out offset) || Math.Abs(offset) > 120))
+                return false;
+            DateTime day = EasterSunday(year).AddDays(offset);
+            value = day.Month * 100 + day.Day;
+            return true;
+        }
+        string[] bits = text.Split('-');
         if (bits.Length != 2 || !int.TryParse(bits[0], out int m) || !int.TryParse(bits[1], out int d))
             return false;
         if (m < 1 || m > 12 || d < 1 || d > 31)
@@ -647,13 +898,27 @@ public partial class MapThemes : CovePlugin
         return true;
     }
 
+    // the Western (Gregorian) Easter Sunday
+    private static DateTime EasterSunday(int y)
+    {
+        int a = y % 19, b = y / 100, c = y % 100, d = b / 4, e = b % 4, f = (b + 8) / 25, g = (b - f + 1) / 3;
+        int h = (19 * a + b - d - g + 15) % 30, i = c / 4, k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7;
+        int m = (a + 11 * h + 22 * l) / 451;
+        int month = (h + l - 7 * m + 114) / 31, day = (h + l - 7 * m + 114) % 31 + 1;
+        return new DateTime(y, month, day);
+    }
+
     // ---- mapthemes.txt ----
 
     private void LoadFile()
     {
         var list = new List<Decoration>();
-        string setting = "auto", xmas = "12-01 to 01-06", winter = "";
-        bool cover = true;
+        string setting = "auto";
+        var loaded = NewConfigs();
+        string? legacyXmas = null, legacyWinter = null;
+        var keysSeen = new HashSet<string>();
+        bool fileHasKey(string k) => keysSeen.Contains(k);
+        bool? legacyCover = null;
         try
         {
             foreach (string raw in File.ReadAllLines(path))
@@ -666,17 +931,32 @@ public partial class MapThemes : CovePlugin
                 {
                     string key = line.Substring(0, eq).Trim().ToLowerInvariant();
                     string value = line.Substring(eq + 1).Trim();
+                    if (key.Contains('.'))
+                    {
+                        string[] kk = key.Split('.', 2);
+                        keysSeen.Add(NormalizeTheme(kk[0]) + "." + kk[1].Trim().Replace("-", "_"));
+                    }
                     if (key == "theme")
                     {
                         string t = value.ToLowerInvariant();
+                        if (t != "auto" && t != "off")
+                            t = NormalizeTheme(t);
                         setting = t == "auto" || Array.IndexOf(ThemeNames, t) >= 0 ? t : "auto";
                     }
                     else if (key == "christmas_dates")
-                        xmas = value;
+                        legacyXmas = value;
                     else if (key == "winter_dates")
-                        winter = value;
+                        legacyWinter = value;
                     else if (key == "snow_cover")
-                        cover = value.ToLowerInvariant() is not ("off" or "no" or "false" or "0");
+                        legacyCover = value.ToLowerInvariant() is not ("off" or "no" or "false" or "0");
+                    else if (key.Contains('.'))
+                    {
+                        // <theme>.<option> = value
+                        string[] kv = key.Split('.', 2);
+                        string th = NormalizeTheme(kv[0]);
+                        if (loaded.TryGetValue(th, out ThemeConfig? cfg))
+                            TrySetOption(cfg, kv[1].Trim().Replace("-", "_"), value, out _);
+                    }
                     continue;
                 }
                 // a decoration: theme kind x y z rotation size
@@ -717,12 +997,18 @@ public partial class MapThemes : CovePlugin
                 seen.Add(d.Id);
             }
         }
+        // files from before the themes had their own options
+        if (legacyXmas != null && !fileHasKey("christmas.dates")) loaded["christmas"].Dates = legacyXmas;
+        if (legacyWinter != null && !fileHasKey("winter.dates")) loaded["winter"].Dates = legacyWinter;
+        if (legacyCover != null)
+        {
+            if (!fileHasKey("winter.snow_cover")) loaded["winter"].SnowCover = legacyCover.Value;
+            if (!fileHasKey("christmas.snow_cover")) loaded["christmas"].SnowCover = legacyCover.Value;
+        }
         decorations.Clear();
         decorations.AddRange(list);
         themeSetting = setting;
-        christmasDates = xmas;
-        winterDates = winter;
-        snowCover = cover;
+        configs = loaded;
         shownTheme = PickTheme(DateTime.Now);
         loadedWriteTime = File.GetLastWriteTimeUtc(path);
     }
@@ -733,17 +1019,29 @@ public partial class MapThemes : CovePlugin
     private void SaveFile()
     {
         var sb = new StringBuilder();
-        sb.AppendLine("# Map Themes: seasonal decorations shown by the Wolfpark HUD.");
-        sb.AppendLine("# theme = off, winter, christmas or auto (auto picks by the server's date)");
-        sb.AppendLine("# Dates are month-day, both days included: 12-01 to 01-06. Leave winter_dates empty for no winter.");
+        sb.AppendLine("# Map Themes: seasonal decorations, snow and particles shown by the Wolfpark HUD.");
+        sb.AppendLine("# theme = off, auto (picks by the dates below; the shortest range wins) or one of: " + string.Join(", ", ThemeNames.Skip(1)));
+        sb.AppendLine("# Every theme has the same options (change them here, or in game with !mapset <theme> <option> <value>):");
+        sb.AppendLine("#   <theme>.dates       month-day ranges, both days count: 12-01 to 01-06 (may wrap the new year). Several with commas.");
+        sb.AppendLine("#                       easter, easter-14, easter+1 follow Easter. Leave empty for never.");
+        sb.AppendLine("#   <theme>.snowfall    on or off, falling snow");
+        sb.AppendLine("#   <theme>.snow_cover  on or off, snow on every surface that faces up");
+        sb.AppendLine("#   <theme>.particles   " + string.Join(", ", ParticleNames));
+        sb.AppendLine("#   <theme>.sky         a color like e9eef2, or off for the game's own sky");
         sb.AppendLine("# Decorations are added in game with !mapadd; each line is: theme kind x y z rotation size% id");
-        sb.AppendLine("# Kinds: tree, snowman, present, candycane, launcher. The file is read again about 10 s after you save it.");
+        sb.AppendLine("# Kinds: " + KindList + ". Any kind can go in any theme. The file is read again about 10 s after you save it.");
         sb.AppendLine("# Fireworks launchers (theme 'fireworks', shown in every theme) end with their settings, set in game with L.");
         sb.AppendLine($"theme = {themeSetting}");
-        sb.AppendLine($"christmas_dates = {christmasDates}");
-        sb.AppendLine($"winter_dates = {winterDates}");
-        sb.AppendLine("# snow_cover = on puts snow on every surface that faces up in the winter and christmas themes");
-        sb.AppendLine($"snow_cover = {(snowCover ? "on" : "off")}");
+        sb.AppendLine();
+        foreach (string name in ThemeNames.Skip(1))
+        {
+            ThemeConfig c = configs[name];
+            sb.AppendLine($"{name}.dates = {c.Dates}");
+            sb.AppendLine($"{name}.snowfall = {(c.Snowfall ? "on" : "off")}");
+            sb.AppendLine($"{name}.snow_cover = {(c.SnowCover ? "on" : "off")}");
+            sb.AppendLine($"{name}.particles = {c.Particles}");
+            sb.AppendLine($"{name}.sky = {(c.Sky == "" ? "off" : c.Sky)}");
+        }
         sb.AppendLine();
         foreach (Decoration d in decorations)
         {
