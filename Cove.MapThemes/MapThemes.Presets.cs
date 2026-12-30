@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Cove.Server;
+using Cove.Server.Actor;
 using Cove.Server.Plugins;
 
 /// <summary>
