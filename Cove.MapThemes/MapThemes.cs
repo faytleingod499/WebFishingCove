@@ -216,6 +216,7 @@ public partial class MapThemes : CovePlugin
         SetCommandAccess("mapclear", CommandAccess.Admin);
 
         InitFireworks();
+        InitPresets();
     }
 
     public override void onEnd()
@@ -276,6 +277,7 @@ public partial class MapThemes : CovePlugin
                         Changed();
                     }
                 }
+                CheckPresetFile(now);
                 due = SendQueued(now);
             }
             // Sent OUTSIDE our lock. Sending takes the server's state lock, and the network thread holds that lock while it
@@ -920,6 +922,22 @@ public partial class MapThemes : CovePlugin
         bool fileHasKey(string k) => keysSeen.Contains(k);
         bool? legacyCover = null;
         string? section = null; // the [theme] heading we are under (null before the first one)
+        Dictionary<string, string>? lk = null; // the named lines of the [launcher N] section we are in
+        int lid = 0;
+        void flushLauncher()
+        {
+            if (lk == null)
+                return;
+            string[] pos = lk.TryGetValue("position", out string? pt) ? pt.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries) : Array.Empty<string>();
+            if (pos.Length == 3 && TryFloat(pos[0], out float px) && TryFloat(pos[1], out float py) && TryFloat(pos[2], out float pz)
+                && list.Count(d => d.Theme == LauncherTheme) < MaxLaunchers)
+            {
+                int rot = lk.TryGetValue("rotation", out string? rt) && int.TryParse(rt, out int rr) ? ((rr % 360) + 360) % 360 : 0;
+                int size = lk.TryGetValue("scale", out string? st) && int.TryParse(st, out int ss) ? Math.Clamp(ss, 25, 300) : 100;
+                list.Add(new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = px, Y = py, Z = pz, Rot = rot, Size = size, Id = lid, Settings = SettingsFromReadable(lk, DefaultFireworkSettings) });
+            }
+            lk = null;
+        }
         try
         {
             foreach (string raw in File.ReadAllLines(path))
@@ -930,6 +948,14 @@ public partial class MapThemes : CovePlugin
                 if (line.StartsWith("[") && line.EndsWith("]"))
                 {
                     string head = line.Substring(1, line.Length - 2).Trim().ToLowerInvariant();
+                    flushLauncher();
+                    if (head.StartsWith("launcher") && head != LauncherTheme)
+                    {
+                        lk = new Dictionary<string, string>();
+                        lid = int.TryParse(head.Substring(8).Trim(), out int hid) && hid > 0 ? hid : 0;
+                        section = "";
+                        continue;
+                    }
                     section = head == LauncherTheme ? LauncherTheme : NormalizeTheme(head);
                     if (section != LauncherTheme && !loaded.ContainsKey(section))
                         section = ""; // an unknown heading: its lines are ignored
@@ -940,6 +966,11 @@ public partial class MapThemes : CovePlugin
                 {
                     string key = line.Substring(0, eq).Trim().ToLowerInvariant();
                     string value = line.Substring(eq + 1).Trim();
+                    if (lk != null)
+                    {
+                        lk[key.Replace("-", "_").Replace(" ", "_")] = value;
+                        continue;
+                    }
                     if (section != null && !key.Contains('.'))
                     {
                         // inside a [theme] section the option names are short: dates = ...
@@ -1002,6 +1033,7 @@ public partial class MapThemes : CovePlugin
                 string settings = isLauncher ? CleanFireworkSettings(f.Length > 8 ? f[8] : "") : "";
                 list.Add(new Decoration { Theme = theme, Kind = kind.Code, X = x, Y = y, Z = z, Rot = rot, Size = size, Id = id, Settings = settings });
             }
+            flushLauncher();
         }
         catch (Exception e)
         {
@@ -1056,7 +1088,8 @@ public partial class MapThemes : CovePlugin
         sb.AppendLine("#   sky         a color like e9eef2, or off for the game's own sky");
         sb.AppendLine("# and its decorations, one per line:  kind x y z rotation size% id");
         sb.AppendLine("#   kinds: " + KindList + " (any kind can go in any theme)");
-        sb.AppendLine("# The [fireworks] section holds the launchers (shown in every theme); their settings are set in game with L.");
+        sb.AppendLine("# Each fireworks launcher is its own [launcher N] section at the end (shown in every theme): position, rotation, scale in %");
+        sb.AppendLine("# and the firework settings, which are also set in game with L. What the named lines mean is listed in fireworkpresets.txt.");
         sb.AppendLine();
         sb.AppendLine($"theme = {themeSetting}");
         string deco(Decoration d) => string.Join(" ",
@@ -1083,10 +1116,17 @@ public partial class MapThemes : CovePlugin
                 sb.AppendLine(deco(d));
         }
         sb.AppendLine();
-        sb.AppendLine("# ----------------------------------------");
-        sb.AppendLine($"[{LauncherTheme}]");
         foreach (Decoration d in decorations.Where(x => x.Theme == LauncherTheme))
-            sb.AppendLine(deco(d));
+        {
+            sb.AppendLine();
+            sb.AppendLine("# ----------------------------------------");
+            sb.AppendLine($"[launcher {d.Id}]");
+            sb.AppendLine($"position = {d.X.ToString("0.00", CultureInfo.InvariantCulture)} {d.Y.ToString("0.00", CultureInfo.InvariantCulture)} {d.Z.ToString("0.00", CultureInfo.InvariantCulture)}");
+            sb.AppendLine($"rotation = {d.Rot.ToString(CultureInfo.InvariantCulture)}");
+            sb.AppendLine($"scale = {d.Size.ToString(CultureInfo.InvariantCulture)}");
+            foreach (string line in ReadableLines(d.Settings))
+                sb.AppendLine(line);
+        }
         string tmp = path + ".tmp";
         File.WriteAllText(tmp, sb.ToString());
         File.Move(tmp, path, true);

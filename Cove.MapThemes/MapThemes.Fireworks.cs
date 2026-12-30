@@ -20,7 +20,7 @@ public partial class MapThemes
 {
     private const int LauncherKind = 5;
     private const string LauncherTheme = "fireworks";
-    private const int MaxLaunchers = 40;
+    private const int MaxLaunchers = 100;
     private const string ShowHeader = "wpk";
     private const long EffectBits = 0xFFFF;
 
@@ -265,7 +265,7 @@ public partial class MapThemes
             : d.Id.ToString(CultureInfo.InvariantCulture)).ToList();
         double seconds = launchers.Max(d => LauncherSeconds(d.Settings));
         showEndsAt = Math.Max(showEndsAt, Environment.TickCount64 + (long)(seconds * 1000));
-        // one line if it fits (it always does for ids alone: 40 launchers); split by launchers otherwise
+        // one line if it fits (it always does for ids alone: 100 launchers); split by launchers otherwise
         var bodies = new List<string>();
         string current = "";
         foreach (string entry in entries)
