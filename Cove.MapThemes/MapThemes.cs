@@ -919,6 +919,7 @@ public partial class MapThemes : CovePlugin
         var keysSeen = new HashSet<string>();
         bool fileHasKey(string k) => keysSeen.Contains(k);
         bool? legacyCover = null;
+        string? section = null; // the [theme] heading we are under (null before the first one)
         try
         {
             foreach (string raw in File.ReadAllLines(path))
@@ -926,11 +927,30 @@ public partial class MapThemes : CovePlugin
                 string line = raw.Trim();
                 if (line == "" || line.StartsWith("#"))
                     continue;
+                if (line.StartsWith("[") && line.EndsWith("]"))
+                {
+                    string head = line.Substring(1, line.Length - 2).Trim().ToLowerInvariant();
+                    section = head == LauncherTheme ? LauncherTheme : NormalizeTheme(head);
+                    if (section != LauncherTheme && !loaded.ContainsKey(section))
+                        section = ""; // an unknown heading: its lines are ignored
+                    continue;
+                }
                 int eq = line.IndexOf('=');
                 if (eq > 0)
                 {
                     string key = line.Substring(0, eq).Trim().ToLowerInvariant();
                     string value = line.Substring(eq + 1).Trim();
+                    if (section != null && !key.Contains('.'))
+                    {
+                        // inside a [theme] section the option names are short: dates = ...
+                        if (section != "" && section != LauncherTheme)
+                        {
+                            string opt = key.Replace("-", "_");
+                            TrySetOption(loaded[section], opt, value, out _);
+                            keysSeen.Add(section + "." + opt);
+                        }
+                        continue;
+                    }
                     if (key.Contains('.'))
                     {
                         string[] kk = key.Split('.', 2);
@@ -962,6 +982,8 @@ public partial class MapThemes : CovePlugin
                 // a decoration: theme kind x y z rotation size
                 // (launchers: fireworks launcher x y z rotation size id settings)
                 string[] f = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                if (section != null && section != "" && f.Length > 0 && KindByName.ContainsKey(f[0].ToLowerInvariant()))
+                    f = new[] { section }.Concat(f).ToArray(); // under a heading the theme is left out: kind x y z rot size id
                 if (f.Length < 5)
                     continue;
                 if (!KindByName.TryGetValue(f[1].ToLowerInvariant(), out var kind))
@@ -1020,41 +1042,51 @@ public partial class MapThemes : CovePlugin
     {
         var sb = new StringBuilder();
         sb.AppendLine("# Map Themes: seasonal decorations, snow and particles shown by the Wolfpark HUD.");
-        sb.AppendLine("# theme = off, auto (picks by the dates below; the shortest range wins) or one of: " + string.Join(", ", ThemeNames.Skip(1)));
-        sb.AppendLine("# Every theme has the same options (change them here, or in game with !mapset <theme> <option> <value>):");
-        sb.AppendLine("#   <theme>.dates       month-day ranges, both days count: 12-01 to 01-06 (may wrap the new year). Several with commas.");
-        sb.AppendLine("#                       easter, easter-14, easter+1 follow Easter. Leave empty for never.");
-        sb.AppendLine("#   <theme>.snowfall    on or off, falling snow");
-        sb.AppendLine("#   <theme>.snow_cover  on or off, snow on every surface that faces up");
-        sb.AppendLine("#   <theme>.particles   " + string.Join(", ", ParticleNames));
-        sb.AppendLine("#   <theme>.sky         a color like e9eef2, or off for the game's own sky");
-        sb.AppendLine("# Decorations are added in game with !mapadd; each line is: theme kind x y z rotation size% id");
-        sb.AppendLine("# Kinds: " + KindList + ". Any kind can go in any theme. The file is read again about 10 s after you save it.");
-        sb.AppendLine("# Fireworks launchers (theme 'fireworks', shown in every theme) end with their settings, set in game with L.");
-        sb.AppendLine($"theme = {themeSetting}");
+        sb.AppendLine("# You can edit this file; the server reads it again about 10 s after you save it. In game: !maptheme, !mapset, !mapadd.");
+        sb.AppendLine("#");
+        sb.AppendLine("# theme = off, auto (picks by the dates; if several match today the shortest range wins) or one of:");
+        sb.AppendLine("#   " + string.Join(", ", ThemeNames.Skip(1)));
+        sb.AppendLine("#");
+        sb.AppendLine("# Each theme below is its own [section] with the same options:");
+        sb.AppendLine("#   dates       month-day ranges, both days count: 12-01 to 01-06 (may wrap the new year). Several with commas.");
+        sb.AppendLine("#               easter, easter-14, easter+1 follow Easter. Leave empty for never.");
+        sb.AppendLine("#   snowfall    on or off, falling snow");
+        sb.AppendLine("#   snow_cover  on or off, snow on every surface that faces up");
+        sb.AppendLine("#   particles   " + string.Join(", ", ParticleNames));
+        sb.AppendLine("#   sky         a color like e9eef2, or off for the game's own sky");
+        sb.AppendLine("# and its decorations, one per line:  kind x y z rotation size% id");
+        sb.AppendLine("#   kinds: " + KindList + " (any kind can go in any theme)");
+        sb.AppendLine("# The [fireworks] section holds the launchers (shown in every theme); their settings are set in game with L.");
         sb.AppendLine();
+        sb.AppendLine($"theme = {themeSetting}");
+        string deco(Decoration d) => string.Join(" ",
+            KindNames[d.Kind],
+            d.X.ToString("0.00", CultureInfo.InvariantCulture),
+            d.Y.ToString("0.00", CultureInfo.InvariantCulture),
+            d.Z.ToString("0.00", CultureInfo.InvariantCulture),
+            d.Rot.ToString(CultureInfo.InvariantCulture),
+            d.Size.ToString(CultureInfo.InvariantCulture),
+            d.Id.ToString(CultureInfo.InvariantCulture))
+            + (d.IsLauncher ? " " + d.Settings : "");
         foreach (string name in ThemeNames.Skip(1))
         {
             ThemeConfig c = configs[name];
-            sb.AppendLine($"{name}.dates = {c.Dates}");
-            sb.AppendLine($"{name}.snowfall = {(c.Snowfall ? "on" : "off")}");
-            sb.AppendLine($"{name}.snow_cover = {(c.SnowCover ? "on" : "off")}");
-            sb.AppendLine($"{name}.particles = {c.Particles}");
-            sb.AppendLine($"{name}.sky = {(c.Sky == "" ? "off" : c.Sky)}");
+            sb.AppendLine();
+            sb.AppendLine("# ----------------------------------------");
+            sb.AppendLine($"[{name}]");
+            sb.AppendLine($"dates = {c.Dates}");
+            sb.AppendLine($"snowfall = {(c.Snowfall ? "on" : "off")}");
+            sb.AppendLine($"snow_cover = {(c.SnowCover ? "on" : "off")}");
+            sb.AppendLine($"particles = {c.Particles}");
+            sb.AppendLine($"sky = {(c.Sky == "" ? "off" : c.Sky)}");
+            foreach (Decoration d in decorations.Where(x => x.Theme == name))
+                sb.AppendLine(deco(d));
         }
         sb.AppendLine();
-        foreach (Decoration d in decorations)
-        {
-            sb.AppendLine(string.Join(" ",
-                d.Theme, KindNames[d.Kind],
-                d.X.ToString("0.00", CultureInfo.InvariantCulture),
-                d.Y.ToString("0.00", CultureInfo.InvariantCulture),
-                d.Z.ToString("0.00", CultureInfo.InvariantCulture),
-                d.Rot.ToString(CultureInfo.InvariantCulture),
-                d.Size.ToString(CultureInfo.InvariantCulture),
-                d.Id.ToString(CultureInfo.InvariantCulture))
-                + (d.IsLauncher ? " " + d.Settings : ""));
-        }
+        sb.AppendLine("# ----------------------------------------");
+        sb.AppendLine($"[{LauncherTheme}]");
+        foreach (Decoration d in decorations.Where(x => x.Theme == LauncherTheme))
+            sb.AppendLine(deco(d));
         string tmp = path + ".tmp";
         File.WriteAllText(tmp, sb.ToString());
         File.Move(tmp, path, true);
