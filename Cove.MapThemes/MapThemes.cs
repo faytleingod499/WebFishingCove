@@ -126,6 +126,7 @@ public partial class MapThemes : CovePlugin
         public int Size = 100;
         public int Id;               // stable number, so the HUD's launcher menu can name the one it edits
         public string Settings = ""; // launchers only: the fireworks settings (MapThemes.Fireworks.cs)
+        public string Layout = "";   // launchers only: the show layout (grid) it belongs to, "" for none (MapThemes.Grid.cs)
         public bool IsLauncher => Kind == LauncherKind;
     }
 
@@ -218,6 +219,7 @@ public partial class MapThemes : CovePlugin
         InitFireworks();
         InitPresets();
         InitLayouts();
+        InitGrid();
     }
 
     public override void onEnd()
@@ -917,6 +919,7 @@ public partial class MapThemes : CovePlugin
     private void LoadFile()
     {
         var list = new List<Decoration>();
+        var loadedGrids = new Dictionary<string, GridShow>(StringComparer.OrdinalIgnoreCase);
         string setting = "auto";
         var loaded = NewConfigs();
         string? legacyXmas = null, legacyWinter = null;
@@ -924,6 +927,19 @@ public partial class MapThemes : CovePlugin
         bool fileHasKey(string k) => keysSeen.Contains(k);
         bool? legacyCover = null;
         string? section = null; // the [theme] heading we are under (null before the first one)
+        string? gridName = null; // the [show NAME] section we are in, and its lines
+        Dictionary<string, string>? gk = null;
+        void flushGrid()
+        {
+            if (gridName != null && gk != null && gk.TryGetValue("center", out string? ct))
+            {
+                string[] c = ct.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+                if (c.Length == 3 && TryFloat(c[0], out float cx) && TryFloat(c[1], out float cy) && TryFloat(c[2], out float cz) && loadedGrids.Count < MaxGrids)
+                    loadedGrids[gridName] = new GridShow { Name = gridName, Cx = cx, Cy = cy, Cz = cz };
+            }
+            gridName = null;
+            gk = null;
+        }
         Dictionary<string, string>? lk = null; // the named lines of the [launcher N] section we are in
         int lid = 0;
         void flushLauncher()
@@ -936,7 +952,8 @@ public partial class MapThemes : CovePlugin
             {
                 int rot = lk.TryGetValue("rotation", out string? rt) && int.TryParse(rt, out int rr) ? ((rr % 360) + 360) % 360 : 0;
                 int size = lk.TryGetValue("scale", out string? st) && int.TryParse(st, out int ss) ? Math.Clamp(ss, 25, 300) : 100;
-                list.Add(new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = px, Y = py, Z = pz, Rot = rot, Size = size, Id = lid, Settings = SettingsFromReadable(lk, DefaultFireworkSettings) });
+                list.Add(new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = px, Y = py, Z = pz, Rot = rot, Size = size, Id = lid, Settings = SettingsFromReadable(lk, DefaultFireworkSettings),
+                    Layout = lk.TryGetValue("layout", out string? ly) ? CleanPresetName(ly) : "" });
             }
             lk = null;
         }
@@ -951,6 +968,14 @@ public partial class MapThemes : CovePlugin
                 {
                     string head = line.Substring(1, line.Length - 2).Trim().ToLowerInvariant();
                     flushLauncher();
+                    flushGrid();
+                    if (head.StartsWith("show ") || head.StartsWith("show:"))
+                    {
+                        gridName = CleanPresetName(head.Substring(5));
+                        gk = new Dictionary<string, string>();
+                        section = "";
+                        continue;
+                    }
                     if (head.StartsWith("launcher") && head != LauncherTheme)
                     {
                         lk = new Dictionary<string, string>();
@@ -971,6 +996,11 @@ public partial class MapThemes : CovePlugin
                     if (lk != null)
                     {
                         lk[key.Replace("-", "_").Replace(" ", "_")] = value;
+                        continue;
+                    }
+                    if (gk != null)
+                    {
+                        gk[key] = value;
                         continue;
                     }
                     if (section != null && !key.Contains('.'))
@@ -1036,6 +1066,7 @@ public partial class MapThemes : CovePlugin
                 list.Add(new Decoration { Theme = theme, Kind = kind.Code, X = x, Y = y, Z = z, Rot = rot, Size = size, Id = id, Settings = settings });
             }
             flushLauncher();
+            flushGrid();
         }
         catch (Exception e)
         {
@@ -1063,6 +1094,9 @@ public partial class MapThemes : CovePlugin
         }
         decorations.Clear();
         decorations.AddRange(list);
+        grids.Clear();
+        foreach (var pair in loadedGrids)
+            grids[pair.Key] = pair.Value;
         themeSetting = setting;
         configs = loaded;
         shownTheme = PickTheme(DateTime.Now);
@@ -1118,11 +1152,21 @@ public partial class MapThemes : CovePlugin
                 sb.AppendLine(deco(d));
         }
         sb.AppendLine();
+        foreach (GridShow g in grids.Values.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            sb.AppendLine();
+            sb.AppendLine("# ----------------------------------------");
+            sb.AppendLine($"[show {g.Name}]");
+            sb.AppendLine("# the middle of the grid; launchers of this show stand on its grid squares");
+            sb.AppendLine($"center = {g.Cx.ToString("0.00", CultureInfo.InvariantCulture)} {g.Cy.ToString("0.00", CultureInfo.InvariantCulture)} {g.Cz.ToString("0.00", CultureInfo.InvariantCulture)}");
+        }
         foreach (Decoration d in decorations.Where(x => x.Theme == LauncherTheme))
         {
             sb.AppendLine();
             sb.AppendLine("# ----------------------------------------");
             sb.AppendLine($"[launcher {d.Id}]");
+            if (d.Layout != "")
+                sb.AppendLine($"layout = {d.Layout}");
             sb.AppendLine($"position = {d.X.ToString("0.00", CultureInfo.InvariantCulture)} {d.Y.ToString("0.00", CultureInfo.InvariantCulture)} {d.Z.ToString("0.00", CultureInfo.InvariantCulture)}");
             sb.AppendLine($"rotation = {d.Rot.ToString(CultureInfo.InvariantCulture)}");
             sb.AppendLine($"scale = {d.Size.ToString(CultureInfo.InvariantCulture)}");
