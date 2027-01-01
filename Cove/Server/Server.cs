@@ -360,13 +360,19 @@ namespace Cove.Server
                         var listed = AllPlayers.Find(p => p.SteamId == userId);
                         if (listed != null)
                         {
-                            // A game repeats its join request about once a second until the accept reaches it, so a
-                            // request shortly after the accept is just a repeat: send the member list only, as before.
-                            // (Do NOT send the accept again: each accept makes the game restart its connection to the
-                            // server, which slowed every join down, 2026-12-27.) A request long after the accept means
-                            // the player is joining again and their earlier leave never reached us (Raykin, 2026-12-27:
-                            // "asking to join" forever). Drop the stale entry and accept anew.
-                            if (acceptedAt.TryGetValue(userId.m_SteamID, out long acceptedTick) && Environment.TickCount64 - acceptedTick < 30000)
+                            // A game repeats its join request about once a second while it is joining (often for
+                            // more than 30 s), so a request from someone who is still joining is just a repeat: send
+                            // the member list only, as before. (Do NOT send the accept again: each accept makes the game
+                            // restart its connection to the server, 2026-12-27.) Only a request from someone who had
+                            // already FINISHED joining (their character is registered) and was accepted more than 30 s
+                            // ago, or who has been stuck half-joined for over 3 minutes, is a real rejoin whose earlier
+                            // leave never reached us (Raykin, 2026-12-27). Treating a slow join as a rejoin told everyone
+                            // the player had left mid-join and closed their connection: players joined "invisible"
+                            // (Raykin and Bleat Man, 2026-12-31).
+                            bool finishedJoining = allActors.Contains(listed);
+                            long sinceAccept = acceptedAt.TryGetValue(userId.m_SteamID, out long acceptedTick) ? Environment.TickCount64 - acceptedTick : long.MaxValue;
+                            bool rejoin = finishedJoining ? sinceAccept >= 30000 : sinceAccept >= 180000;
+                            if (!rejoin)
                             {
                                 sendWebLobbyPacket(userId);
                                 return;
