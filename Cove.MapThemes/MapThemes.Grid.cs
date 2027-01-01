@@ -24,7 +24,7 @@ using Cove.Server.Plugins;
 public partial class MapThemes
 {
     private const float GridSpot = 0.94f;   // meters between spots
-    private const int MaxGridSpot = 150;    // spots either way from the center (about 141 m)
+    private const int MaxGridSpot = 1000;   // spots either way from the center (940 m: the whole map with its ocean)
     private const int MaxGrids = 20;
     private const float MaxGridRise = 60f;  // meters a launcher can be above or below the center
 
