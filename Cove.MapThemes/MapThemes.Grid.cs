@@ -11,8 +11,9 @@ using Cove.Server.Plugins;
 /// Commands (admin, hidden, sent by the HUD):
 ///     !fwgrid list
 ///     !fwgrid new &lt;name&gt; &lt;x&gt; &lt;y&gt; &lt;z&gt;           a new layout whose center is that point
-///     !fwgrid add &lt;name&gt; &lt;gx&gt; &lt;gz&gt; [rotation] [copy id]
-///     !fwgrid move &lt;id&gt; &lt;gx&gt; &lt;gz&gt;
+///     !fwgrid add &lt;name&gt; &lt;gx&gt; &lt;gz&gt; [rotation] [copy id, 0 for none] [height y]
+///     !fwgrid move &lt;id&gt; &lt;gx&gt; &lt;gz&gt; [height y]
+/// (without a height: the center's height for add, the launcher's own for move)
 ///     !fwgrid remove &lt;id&gt;                      removes the launcher
 ///     !fwgrid delete &lt;name&gt;                    the layout and its launchers
 /// The list goes to that player only as chat lines:   wpg:&lt;part&gt;:&lt;parts&gt;:&lt;name&gt;~&lt;cx*100&gt;~&lt;cy*100&gt;~&lt;cz*100&gt;~&lt;id&gt;.&lt;id&gt;...;...
@@ -23,6 +24,7 @@ public partial class MapThemes
     private const float GridSpot = 0.94f;   // meters between spots
     private const int MaxGridSpot = 150;    // spots either way from the center (about 141 m)
     private const int MaxGrids = 20;
+    private const float MaxGridRise = 60f;  // meters a launcher can be above or below the center
 
     private class GridShow
     {
@@ -105,7 +107,7 @@ public partial class MapThemes
                     decorations.Add(new Decoration
                     {
                         Theme = LauncherTheme, Kind = LauncherKind, Id = NextId(), Settings = settings, Layout = g.Name, Rot = rot, Size = 100,
-                        X = g.Cx + gx * GridSpot, Y = g.Cy, Z = g.Cz + gz * GridSpot,
+                        X = g.Cx + gx * GridSpot, Y = GridHeight(g, args, 6, g.Cy), Z = g.Cz + gz * GridSpot,
                     });
                     SaveFile();
                     break;
@@ -125,7 +127,7 @@ public partial class MapThemes
                     }
                     d.X = g.Cx + gx * GridSpot;
                     d.Z = g.Cz + gz * GridSpot;
-                    d.Y = g.Cy;
+                    d.Y = GridHeight(g, args, 4, d.Y);
                     SaveFile();
                     break;
                 }
@@ -159,6 +161,13 @@ public partial class MapThemes
         if (reply != "")
             SendPlayerChatMessage(player, reply);
         SendGridList(player);
+    }
+
+    // the height given in a command, or the fallback; never far from the layout's center
+    private static float GridHeight(GridShow g, string[] args, int at, float fallback)
+    {
+        float y = args.Length > at && TryFloat(args[at], out float v) ? v : fallback;
+        return Math.Max(g.Cy - MaxGridRise, Math.Min(g.Cy + MaxGridRise, y));
     }
 
     // is a launcher of that layout on the spot (ignoring the launcher 'except')?

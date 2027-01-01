@@ -420,14 +420,17 @@ public partial class MapThemes : CovePlugin
                 continue;
             if (!modern && theme == 0 && !d.IsLauncher)
                 continue;
+            // protocol 5: a launcher on a show grid is sent in hundredths of a meter with ",1" at the end. The HUD then puts it
+            // exactly there (neighbors touch, the height is the grid level) instead of onto the ground.
+            bool exact = protocol >= 5 && d.IsLauncher && d.Layout != "";
             string item = string.Join(",",
                 d.Kind.ToString(CultureInfo.InvariantCulture),
-                Tenths(d.X), Tenths(d.Y), Tenths(d.Z),
+                exact ? Hundredths(d.X) : Tenths(d.X), exact ? Hundredths(d.Y) : Tenths(d.Y), exact ? Hundredths(d.Z) : Tenths(d.Z),
                 d.Rot.ToString(CultureInfo.InvariantCulture),
                 d.Size.ToString(CultureInfo.InvariantCulture));
             // launchers: ,id,settings (settings are numbers joined by '.'; HUDs before 1.25.0 skip these items)
             if (d.IsLauncher)
-                item += "," + d.Id.ToString(CultureInfo.InvariantCulture) + "," + d.Settings;
+                item += "," + d.Id.ToString(CultureInfo.InvariantCulture) + "," + d.Settings + (exact ? ",1" : "");
             items.Add(item);
         }
 
@@ -455,6 +458,7 @@ public partial class MapThemes : CovePlugin
         return lines;
     }
 
+    private static string Hundredths(float v) => ((int)Math.Round(v * 100f)).ToString(CultureInfo.InvariantCulture);
     private static string Tenths(float v) => ((int)Math.Round(v * 10f)).ToString(CultureInfo.InvariantCulture);
 
     // Takes the lines that are due off the queues; the caller sends them after letting go of our lock.
