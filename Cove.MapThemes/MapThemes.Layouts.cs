@@ -78,7 +78,19 @@ public partial class MapThemes
                     {
                         int rot = keys.TryGetValue("rotation", out string? rt) && int.TryParse(rt, out int rr) ? ((rr % 360) + 360) % 360 : 0;
                         int size = keys.TryGetValue("scale", out string? st) && int.TryParse(st, out int ss) ? Math.Clamp(ss, 25, 300) : 100;
-                        list.Add(new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = px, Y = py, Z = pz, Rot = rot, Size = size, Settings = SettingsFromReadable(keys, DefaultFireworkSettings) });
+                        var made = new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = px, Y = py, Z = pz, Rot = rot, Size = size, Settings = SettingsFromReadable(keys, DefaultFireworkSettings) };
+                        if (keys.TryGetValue("show", out string? sh) && keys.TryGetValue("show_center", out string? sc))
+                        {
+                            string[] c = sc.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+                            string grid = CleanPresetName(sh);
+                            if (grid != "" && c.Length == 3 && TryFloat(c[0], out float cx) && TryFloat(c[1], out float cy) && TryFloat(c[2], out float cz))
+                            {
+                                made.Layout = grid;
+                                made.OnGround = keys.TryGetValue("on_ground", out string? og) && IsYes(og);
+                                made.SavedGrid = new GridShow { Name = grid, Cx = cx, Cy = cy, Cz = cz };
+                            }
+                        }
+                        list.Add(made);
                     }
                 }
                 keys = null;
@@ -136,6 +148,13 @@ public partial class MapThemes
                 n++;
                 sb.AppendLine();
                 sb.AppendLine($"[{pair.Key} / launcher {n}]");
+                if (d.Layout != "" && d.SavedGrid != null)
+                {
+                    sb.AppendLine($"show = {d.Layout}");
+                    sb.AppendLine($"show_center = {d.SavedGrid.Cx.ToString("0.00", CultureInfo.InvariantCulture)} {d.SavedGrid.Cy.ToString("0.00", CultureInfo.InvariantCulture)} {d.SavedGrid.Cz.ToString("0.00", CultureInfo.InvariantCulture)}");
+                    if (d.OnGround)
+                        sb.AppendLine("on_ground = yes");
+                }
                 sb.AppendLine($"position = {d.X.ToString("0.00", CultureInfo.InvariantCulture)} {d.Y.ToString("0.00", CultureInfo.InvariantCulture)} {d.Z.ToString("0.00", CultureInfo.InvariantCulture)}");
                 sb.AppendLine($"rotation = {d.Rot.ToString(CultureInfo.InvariantCulture)}");
                 sb.AppendLine($"scale = {d.Size.ToString(CultureInfo.InvariantCulture)}");
@@ -168,7 +187,17 @@ public partial class MapThemes
                 else
                 {
                     bool replaced = layouts.ContainsKey(name);
-                    layouts[name] = current.Select(d => new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = d.X, Y = d.Y, Z = d.Z, Rot = d.Rot, Size = d.Size, Settings = d.Settings }).ToList();
+                    layouts[name] = current.Select(d =>
+                    {
+                        // a launcher on a show grid remembers the grid, so applying puts it back on it
+                        GridShow? g = d.Layout != "" && grids.TryGetValue(d.Layout, out GridShow? found) ? found : null;
+                        return new Decoration
+                        {
+                            Theme = LauncherTheme, Kind = LauncherKind, X = d.X, Y = d.Y, Z = d.Z, Rot = d.Rot, Size = d.Size, Settings = d.Settings,
+                            Layout = g?.Name ?? "", OnGround = g != null && d.OnGround,
+                            SavedGrid = g == null ? null : new GridShow { Name = g.Name, Cx = g.Cx, Cy = g.Cy, Cz = g.Cz },
+                        };
+                    }).ToList();
                     SaveLayouts();
                     reply = $"{(replaced ? "Replaced" : "Saved")} layout '{name}' with {current.Count} launcher(s).";
                     Log($"Map Themes: {player.Username} saved the firework layout '{name}' ({current.Count} launchers).");
@@ -182,7 +211,11 @@ public partial class MapThemes
                 {
                     int old = decorations.RemoveAll(d => d.IsLauncher);
                     foreach (Decoration s in saved.Take(MaxLaunchers))
-                        decorations.Add(new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = s.X, Y = s.Y, Z = s.Z, Rot = s.Rot, Size = s.Size, Id = NextId(), Settings = s.Settings });
+                    {
+                        string grid = GridFor(s);
+                        decorations.Add(new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = s.X, Y = s.Y, Z = s.Z, Rot = s.Rot, Size = s.Size, Id = NextId(), Settings = s.Settings,
+                            Layout = grid, OnGround = grid != "" && s.OnGround });
+                    }
                     SaveFile();
                     Changed();
                     reply = $"Applied layout '{name}': {saved.Count} launcher(s) now (replaced {old}).";
@@ -203,6 +236,20 @@ public partial class MapThemes
         if (reply != "")
             SendPlayerChatMessage(player, reply);
         SendLayoutList(player);
+    }
+
+    // the show layout a saved launcher goes back to: the one it was on (made again if it was deleted), or none ("") when a layout
+    // of that name now has another center
+    private string GridFor(Decoration s)
+    {
+        if (s.Layout == "" || s.SavedGrid == null)
+            return "";
+        if (grids.TryGetValue(s.Layout, out GridShow? g))
+            return Math.Abs(g.Cx - s.SavedGrid.Cx) < 0.03 && Math.Abs(g.Cz - s.SavedGrid.Cz) < 0.03 ? g.Name : "";
+        if (grids.Count >= MaxGrids)
+            return "";
+        grids[s.Layout] = new GridShow { Name = s.Layout, Cx = s.SavedGrid.Cx, Cy = s.SavedGrid.Cy, Cz = s.SavedGrid.Cz };
+        return s.Layout;
     }
 
     private void SendLayoutList(WFPlayer player)

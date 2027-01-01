@@ -127,6 +127,8 @@ public partial class MapThemes : CovePlugin
         public int Id;               // stable number, so the HUD's launcher menu can name the one it edits
         public string Settings = ""; // launchers only: the fireworks settings (MapThemes.Fireworks.cs)
         public string Layout = "";   // launchers only: the show layout (grid) it belongs to, "" for none (MapThemes.Grid.cs)
+        public GridShow? SavedGrid;  // in a saved layout only: the grid it stood on (MapThemes.Layouts.cs)
+        public bool OnGround;        // grid launchers only: stands on the ground at its spot (pulled onto the grid), not at the height Y
         public bool IsLauncher => Kind == LauncherKind;
     }
 
@@ -422,7 +424,8 @@ public partial class MapThemes : CovePlugin
                 continue;
             // protocol 5: a launcher on a show grid is sent in hundredths of a meter with ",1" at the end. The HUD then puts it
             // exactly there (neighbors touch, the height is the grid level) instead of onto the ground.
-            bool exact = protocol >= 5 && d.IsLauncher && d.Layout != "";
+            // protocol 6: ",2" is the exact spot, but standing on the ground there. A protocol 5 HUD gets that one the old way.
+            bool exact = protocol >= (d.OnGround ? 6 : 5) && d.IsLauncher && d.Layout != "";
             string item = string.Join(",",
                 d.Kind.ToString(CultureInfo.InvariantCulture),
                 exact ? Hundredths(d.X) : Tenths(d.X), exact ? Hundredths(d.Y) : Tenths(d.Y), exact ? Hundredths(d.Z) : Tenths(d.Z),
@@ -430,7 +433,7 @@ public partial class MapThemes : CovePlugin
                 d.Size.ToString(CultureInfo.InvariantCulture));
             // launchers: ,id,settings (settings are numbers joined by '.'; HUDs before 1.25.0 skip these items)
             if (d.IsLauncher)
-                item += "," + d.Id.ToString(CultureInfo.InvariantCulture) + "," + d.Settings + (exact ? ",1" : "");
+                item += "," + d.Id.ToString(CultureInfo.InvariantCulture) + "," + d.Settings + (exact ? (d.OnGround ? ",2" : ",1") : "");
             items.Add(item);
         }
 
@@ -957,7 +960,7 @@ public partial class MapThemes : CovePlugin
                 int rot = lk.TryGetValue("rotation", out string? rt) && int.TryParse(rt, out int rr) ? ((rr % 360) + 360) % 360 : 0;
                 int size = lk.TryGetValue("scale", out string? st) && int.TryParse(st, out int ss) ? Math.Clamp(ss, 25, 300) : 100;
                 list.Add(new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = px, Y = py, Z = pz, Rot = rot, Size = size, Id = lid, Settings = SettingsFromReadable(lk, DefaultFireworkSettings),
-                    Layout = lk.TryGetValue("layout", out string? ly) ? CleanPresetName(ly) : "" });
+                    Layout = lk.TryGetValue("layout", out string? ly) ? CleanPresetName(ly) : "", OnGround = lk.TryGetValue("on_ground", out string? og) && IsYes(og) });
             }
             lk = null;
         }
@@ -1107,6 +1110,8 @@ public partial class MapThemes : CovePlugin
         loadedWriteTime = File.GetLastWriteTimeUtc(path);
     }
 
+    private static bool IsYes(string text) => text.Trim().ToLowerInvariant() is "yes" or "on" or "true" or "1";
+
     private static bool TryFloat(string text, out float value) =>
         float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) && float.IsFinite(value);
 
@@ -1170,7 +1175,11 @@ public partial class MapThemes : CovePlugin
             sb.AppendLine("# ----------------------------------------");
             sb.AppendLine($"[launcher {d.Id}]");
             if (d.Layout != "")
+            {
                 sb.AppendLine($"layout = {d.Layout}");
+                if (d.OnGround)
+                    sb.AppendLine("on_ground = yes");
+            }
             sb.AppendLine($"position = {d.X.ToString("0.00", CultureInfo.InvariantCulture)} {d.Y.ToString("0.00", CultureInfo.InvariantCulture)} {d.Z.ToString("0.00", CultureInfo.InvariantCulture)}");
             sb.AppendLine($"rotation = {d.Rot.ToString(CultureInfo.InvariantCulture)}");
             sb.AppendLine($"scale = {d.Size.ToString(CultureInfo.InvariantCulture)}");
