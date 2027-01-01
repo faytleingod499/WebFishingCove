@@ -10,9 +10,10 @@ using Cove.Server.Plugins;
 ///     wpk:&lt;seed&gt;:&lt;entry&gt;-&lt;entry&gt;...     entry = id, or id_settings (so a just-saved launcher plays its new settings)
 ///     wpk:&lt;seed&gt;:stop                     stops a show
 ///     wpk:&lt;seed&gt;:&lt;entries&gt;:&lt;tenths&gt;      the same show caught up for a HUD that joined late (protocol 3): tenths of a second since it started
+///     wpk:&lt;seed&gt;:&lt;entries&gt;:&lt;tenths&gt;:1    the same, but it takes the place of every show that is going (protocol 7; !fireworks &lt;time&gt;)
 /// Every HUD builds the same show from the seed and each launcher's settings, so everyone sees the same rockets.
 ///
-/// Admin commands: !fireworks (all launchers that join shows), !fireworks stop, !fwfire &lt;id&gt; (one launcher now),
+/// Admin commands: !fireworks (all launchers that join shows), !fireworks &lt;time&gt; (from that moment on, like 1:30), !fireworks stop, !fwfire &lt;id&gt; (one launcher now),
 /// !fwset &lt;id&gt; &lt;settings&gt; (from the HUD menu), !mapclear launchers. The Feed shop's "fireworks" action starts a show
 /// through PluginSignals ("fireworks"); it is refused (and Feed gives the coins back) while a show is going.
 /// </summary>
@@ -69,7 +70,7 @@ public partial class MapThemes
     private void InitFireworks()
     {
         RegisterCommand("fireworks", (player, args) => Safe(player, () => OnFireworks(player, args)));
-        SetCommandDescription("fireworks", "Starts a fireworks show from every launcher (or !fireworks stop)");
+        SetCommandDescription("fireworks", "Starts a fireworks show from every launcher (!fireworks 1:30 starts it from that moment, !fireworks stop ends it)");
         SetCommandAccess("fireworks", CommandAccess.Admin);
 
         RegisterCommand("fwfire", (player, args) => Safe(player, () => OnFireOne(player, args)));
@@ -162,6 +163,17 @@ public partial class MapThemes
             SendPlayerChatMessage(player, "Fireworks stopped.");
             return;
         }
+        // from a moment in the show on, as if it had been going that long; it replaces a show that is going
+        string when = string.Join("", args).Trim().ToLowerInvariant();
+        if (when.StartsWith("from"))
+            when = when.Substring(4);
+        double from = 0;
+        bool jump = when != "";
+        if (jump && !TryTime(when, out from))
+        {
+            SendPlayerChatMessage(player, "Usage: !fireworks, !fireworks 1:30 (from that moment of the show), !fireworks stop");
+            return;
+        }
         List<(WFPlayer, string)> lines;
         int count;
         lock (gate)
@@ -173,11 +185,39 @@ public partial class MapThemes
                 SendPlayerChatMessage(player, "No launcher joins shows. Place one with !mapadd launcher (or turn on \"Join shows\" in its menu).");
                 return;
             }
-            lines = StartShow(launchers, false);
+            double length = launchers.Max(d => LauncherSeconds(d.Settings));
+            if (jump && from >= length)
+            {
+                SendPlayerChatMessage(player, $"The show is only {TimeText(length)} long.");
+                return;
+            }
+            lines = StartShow(launchers, false, jump ? from : -1);
         }
         SendAll(lines);
-        SendPlayerChatMessage(player, $"Fireworks! {count} launcher(s).");
+        SendPlayerChatMessage(player, from > 0 ? $"Fireworks from {TimeText(from)}! {count} launcher(s)." : $"Fireworks! {count} launcher(s).");
         Log($"Map Themes: {player.Username} started a fireworks show ({count} launchers).");
+    }
+
+    // "90", "1:30", "1:30.5" or "1:05:00" in seconds
+    private static bool TryTime(string text, out double seconds)
+    {
+        seconds = 0;
+        string[] parts = text.Split(':');
+        if (parts.Length > 3)
+            return false;
+        foreach (string part in parts)
+        {
+            if (!double.TryParse(part, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double v) || v > 36000)
+                return false;
+            seconds = seconds * 60 + v;
+        }
+        return seconds <= 36000;
+    }
+
+    private static string TimeText(double seconds)
+    {
+        int s = (int)seconds;
+        return s >= 3600 ? $"{s / 3600}:{s / 60 % 60:00}:{s % 60:00}" : $"{s / 60}:{s % 60:00}";
     }
 
     private void OnFireOne(WFPlayer player, string[] args)
@@ -259,14 +299,22 @@ public partial class MapThemes
 
     // ---- the show line ----
 
-    private List<(WFPlayer, string)> StartShow(List<Decoration> launchers, bool withSettings)
+    // from: the second of the show to start at, which also ends every show that is going; -1 for a normal start
+    private List<(WFPlayer, string)> StartShow(List<Decoration> launchers, bool withSettings, double from = -1)
     {
+        bool jump = from >= 0;
+        if (jump)
+        {
+            showEndsAt = 0;
+            activeShows.Clear();
+        }
+        long passed = jump ? (long)(from * 1000) : 0;
         int seed = showRandom.Next(1, int.MaxValue);
         var entries = launchers.Select(d => withSettings
             ? d.Id.ToString(CultureInfo.InvariantCulture) + "_" + d.Settings
             : d.Id.ToString(CultureInfo.InvariantCulture)).ToList();
         double seconds = launchers.Max(d => LauncherSeconds(d.Settings));
-        showEndsAt = Math.Max(showEndsAt, Environment.TickCount64 + (long)(seconds * 1000));
+        showEndsAt = Math.Max(showEndsAt, Environment.TickCount64 + (long)(seconds * 1000) - passed);
         // one line if it fits (it always does for ids alone: 100 launchers); split by launchers otherwise
         var bodies = new List<string>();
         string current = "";
@@ -281,11 +329,21 @@ public partial class MapThemes
         }
         bodies.Add(current);
         var lines = new List<(WFPlayer, string)>();
-        foreach (string body in bodies)
-            lines.AddRange(ShowLines($"{ShowHeader}:{seed}:{body}"));
+        if (jump)
+        {
+            // HUDs that don't know the "takes the place of" mark get a stop first
+            string stop = $"{ShowHeader}:{showRandom.Next(1, int.MaxValue)}:stop";
+            lines.AddRange(ShowLines(stop).Where(l => !(protocols.TryGetValue(l.Item1.SteamId.m_SteamID, out int proto) && proto >= 7)));
+        }
+        for (int i = 0; i < bodies.Count; i++)
+        {
+            // the mark is only on the first line, or the second would end the first one's launchers
+            string line = $"{ShowHeader}:{seed}:{bodies[i]}";
+            lines.AddRange(ShowLines(jump ? $"{line}:{passed / 100}{(i == 0 ? ":1" : "")}" : line));
+        }
         long now = Environment.TickCount64;
         activeShows.RemoveAll(a => a.End <= now);
-        var active = new ActiveShow { Seed = seed, Start = now, End = now + (long)(seconds * 1000), Bodies = bodies };
+        var active = new ActiveShow { Seed = seed, Start = now - passed, End = now + (long)(seconds * 1000) - passed, Bodies = bodies };
         foreach (var (p, _) in lines)
             active.Got.Add(p.SteamId.m_SteamID);
         activeShows.Add(active);
