@@ -102,6 +102,8 @@ public partial class MapThemes
     private int NextId()
     {
         int top = decorations.Count == 0 ? 0 : decorations.Max(d => d.Id);
+        if (away.Count > 0)
+            top = Math.Max(top, away.Max(d => d.Id)); // the ones that are put away keep their numbers
         nextDecorationId = Math.Max(nextDecorationId, top) + 1;
         return nextDecorationId;
     }

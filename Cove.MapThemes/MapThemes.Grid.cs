@@ -16,9 +16,12 @@ using Cove.Server.Plugins;
 /// (without a height: the center's height for add, the launcher's own for move)
 ///     !fwgrid remove &lt;id&gt;                      removes the launcher
 ///     !fwgrid delete &lt;name&gt;                    the layout and its launchers
+///     !fwgrid away &lt;name&gt;                      takes the layout's launchers off the map; the layout keeps them
+///     !fwgrid back &lt;name&gt;                      puts them on the map again
+///     !fwgrid clear &lt;name&gt;                     removes the layout's launchers for good (also the ones put away), the layout stays
 ///     !fwgrid pull &lt;name&gt; [saved layout]        moves every launcher that is in no layout onto the nearest free spots, or brings
 ///                                            in the launchers of a saved layout (!fwlayout) that way; the others stay as they are
-/// The list goes to that player only as chat lines:   wpg:&lt;part&gt;:&lt;parts&gt;:&lt;name&gt;~&lt;cx*100&gt;~&lt;cy*100&gt;~&lt;cz*100&gt;~&lt;id&gt;.&lt;id&gt;...;...
+/// The list goes to that player only as chat lines:   wpg:&lt;part&gt;:&lt;parts&gt;:&lt;name&gt;~&lt;cx*100&gt;~&lt;cy*100&gt;~&lt;cz*100&gt;~&lt;id&gt;.&lt;id&gt;...~&lt;put away&gt;;...
 /// (a long layout is split over several entries with the same name).
 /// </summary>
 public partial class MapThemes
@@ -36,10 +39,15 @@ public partial class MapThemes
 
     private readonly Dictionary<string, GridShow> grids = new(StringComparer.OrdinalIgnoreCase);
 
+    // launchers that were put away: they belong to their layout, but don't stand on the map, don't fire and don't count
+    private readonly List<Decoration> away = new();
+
+    private static bool In(Decoration d, string layout) => d.IsLauncher && string.Equals(d.Layout, layout, StringComparison.OrdinalIgnoreCase);
+
     private void InitGrid()
     {
         RegisterCommand("fwgrid", (player, args) => Safe(player, () => OnGrid(player, args)));
-        SetCommandDescription("fwgrid", "Used by the Wolfpark HUD's Show Manager: layouts on a grid (list, new, add, move, remove, delete, pull)");
+        SetCommandDescription("fwgrid", "Used by the Wolfpark HUD's Show Manager: layouts on a grid (list, new, add, move, remove, delete, pull, away, back, clear)");
         SetCommandAccess("fwgrid", CommandAccess.Admin);
         try
         {
@@ -152,12 +160,20 @@ public partial class MapThemes
                     else
                     {
                         int gone = decorations.RemoveAll(x => x.IsLauncher && string.Equals(x.Layout, name, StringComparison.OrdinalIgnoreCase));
+                        gone += away.RemoveAll(x => In(x, name));
                         SaveFile();
                         reply = $"Deleted layout '{name}' and its {gone} launcher(s).";
                         Log($"Map Themes: {player.Username} deleted the show layout '{name}' ({gone} launchers).");
                     }
                     break;
                 }
+            }
+            if (action is "away" or "back" or "clear")
+            {
+                if (args.Length > 1 && grids.TryGetValue(CleanPresetName(args[1]), out GridShow? show))
+                    reply = action == "away" ? PutAway(player, show) : action == "back" ? BringBack(player, show) : ClearShow(player, show);
+                else
+                    reply = $"Usage: !fwgrid {action} <layout>";
             }
             if (action == "pull")
                 reply = Pull(player, args);
@@ -174,6 +190,62 @@ public partial class MapThemes
     {
         float y = args.Length > at && TryFloat(args[at], out float v) ? v : fallback;
         return Math.Max(g.Cy - MaxGridRise, Math.Min(g.Cy + MaxGridRise, y));
+    }
+
+    private string PutAway(WFPlayer player, GridShow g)
+    {
+        var mine = decorations.Where(d => In(d, g.Name)).ToList();
+        if (mine.Count == 0)
+            return $"Layout '{g.Name}' has no launchers on the map.";
+        decorations.RemoveAll(d => In(d, g.Name));
+        away.AddRange(mine);
+        SaveFile();
+        Log($"Map Themes: {player.Username} put away the {mine.Count} launcher(s) of the show layout '{g.Name}'.");
+        return $"Put away {mine.Count} launcher(s) of '{g.Name}'. The layout keeps them.";
+    }
+
+    private string BringBack(WFPlayer player, GridShow g)
+    {
+        var mine = away.Where(d => In(d, g.Name)).ToList();
+        if (mine.Count == 0)
+            return $"Layout '{g.Name}' has no launchers put away.";
+        int done = 0, taken = 0, full = 0;
+        foreach (Decoration d in mine)
+        {
+            if (decorations.Count(x => x.IsLauncher) >= MaxLaunchers)
+            {
+                full++;
+                continue;
+            }
+            // a launcher was placed there meanwhile
+            if (SpotTaken(g, (int)Math.Round((d.X - g.Cx) / GridSpot), (int)Math.Round((d.Z - g.Cz) / GridSpot), 0))
+            {
+                taken++;
+                continue;
+            }
+            away.Remove(d);
+            decorations.Add(d);
+            done++;
+        }
+        if (done > 0)
+            SaveFile();
+        Log($"Map Themes: {player.Username} brought back {done} launcher(s) of the show layout '{g.Name}'.");
+        string reply = $"Brought back {done} launcher(s) of '{g.Name}'.";
+        if (taken > 0)
+            reply += $" {taken} stayed away: another launcher is on their spot.";
+        if (full > 0)
+            reply += $" {full} stayed away: the map holds {MaxLaunchers}.";
+        return reply;
+    }
+
+    private string ClearShow(WFPlayer player, GridShow g)
+    {
+        int gone = decorations.RemoveAll(d => In(d, g.Name)) + away.RemoveAll(d => In(d, g.Name));
+        if (gone == 0)
+            return $"Layout '{g.Name}' has no launchers.";
+        SaveFile();
+        Log($"Map Themes: {player.Username} removed the {gone} launcher(s) of the show layout '{g.Name}'.");
+        return $"Removed {gone} launcher(s) from '{g.Name}'. The layout itself is still there.";
     }
 
     private string Pull(WFPlayer player, string[] args)
@@ -306,10 +378,11 @@ public partial class MapThemes
             {
                 string head = $"{g.Name}~{(int)Math.Round(g.Cx * 100)}~{(int)Math.Round(g.Cy * 100)}~{(int)Math.Round(g.Cz * 100)}~";
                 var ids = decorations.Where(d => d.IsLauncher && string.Equals(d.Layout, g.Name, StringComparison.OrdinalIgnoreCase)).Select(d => d.Id).ToList();
+                string tail = "~" + away.Count(d => In(d, g.Name));
                 if (ids.Count == 0)
-                    entries.Add(head);
+                    entries.Add(head + tail);
                 for (int i = 0; i < ids.Count; i += 40)
-                    entries.Add(head + string.Join(".", ids.Skip(i).Take(40)));
+                    entries.Add(head + string.Join(".", ids.Skip(i).Take(40)) + tail);
             }
         }
         var parts = new List<string>();

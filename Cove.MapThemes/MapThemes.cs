@@ -926,6 +926,7 @@ public partial class MapThemes : CovePlugin
     private void LoadFile()
     {
         var list = new List<Decoration>();
+        var loadedAway = new List<Decoration>();
         var loadedGrids = new Dictionary<string, GridShow>(StringComparer.OrdinalIgnoreCase);
         string setting = "auto";
         var loaded = NewConfigs();
@@ -954,12 +955,13 @@ public partial class MapThemes : CovePlugin
             if (lk == null)
                 return;
             string[] pos = lk.TryGetValue("position", out string? pt) ? pt.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries) : Array.Empty<string>();
+            bool isAway = lk.TryGetValue("put_away", out string? pa) && IsYes(pa) && lk.ContainsKey("layout");
             if (pos.Length == 3 && TryFloat(pos[0], out float px) && TryFloat(pos[1], out float py) && TryFloat(pos[2], out float pz)
-                && list.Count(d => d.Theme == LauncherTheme) < MaxLaunchers)
+                && (isAway || list.Count(d => d.Theme == LauncherTheme) < MaxLaunchers))
             {
                 int rot = lk.TryGetValue("rotation", out string? rt) && int.TryParse(rt, out int rr) ? ((rr % 360) + 360) % 360 : 0;
                 int size = lk.TryGetValue("scale", out string? st) && int.TryParse(st, out int ss) ? Math.Clamp(ss, 25, 300) : 100;
-                list.Add(new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = px, Y = py, Z = pz, Rot = rot, Size = size, Id = lid, Settings = SettingsFromReadable(lk, DefaultFireworkSettings),
+                (isAway ? loadedAway : list).Add(new Decoration { Theme = LauncherTheme, Kind = LauncherKind, X = px, Y = py, Z = pz, Rot = rot, Size = size, Id = lid, Settings = SettingsFromReadable(lk, DefaultFireworkSettings),
                     Layout = lk.TryGetValue("layout", out string? ly) ? CleanPresetName(ly) : "", OnGround = lk.TryGetValue("on_ground", out string? og) && IsYes(og) });
             }
             lk = null;
@@ -1082,8 +1084,8 @@ public partial class MapThemes : CovePlugin
         }
         // every decoration gets a stable id (missing or repeated ones get new numbers)
         var seen = new HashSet<int>();
-        int top = list.Count == 0 ? 0 : list.Max(d => d.Id);
-        foreach (Decoration d in list)
+        int top = list.Concat(loadedAway).Select(d => d.Id).DefaultIfEmpty(0).Max();
+        foreach (Decoration d in list.Concat(loadedAway))
         {
             if (d.Id <= 0 || !seen.Add(d.Id))
             {
@@ -1101,6 +1103,8 @@ public partial class MapThemes : CovePlugin
         }
         decorations.Clear();
         decorations.AddRange(list);
+        away.Clear();
+        away.AddRange(loadedAway);
         grids.Clear();
         foreach (var pair in loadedGrids)
             grids[pair.Key] = pair.Value;
@@ -1169,7 +1173,7 @@ public partial class MapThemes : CovePlugin
             sb.AppendLine("# the middle of the grid; launchers of this show stand on its grid squares");
             sb.AppendLine($"center = {g.Cx.ToString("0.00", CultureInfo.InvariantCulture)} {g.Cy.ToString("0.00", CultureInfo.InvariantCulture)} {g.Cz.ToString("0.00", CultureInfo.InvariantCulture)}");
         }
-        foreach (Decoration d in decorations.Where(x => x.Theme == LauncherTheme))
+        foreach (Decoration d in decorations.Where(x => x.Theme == LauncherTheme).Concat(away))
         {
             sb.AppendLine();
             sb.AppendLine("# ----------------------------------------");
@@ -1179,6 +1183,8 @@ public partial class MapThemes : CovePlugin
                 sb.AppendLine($"layout = {d.Layout}");
                 if (d.OnGround)
                     sb.AppendLine("on_ground = yes");
+                if (away.Contains(d))
+                    sb.AppendLine("put_away = yes");
             }
             sb.AppendLine($"position = {d.X.ToString("0.00", CultureInfo.InvariantCulture)} {d.Y.ToString("0.00", CultureInfo.InvariantCulture)} {d.Z.ToString("0.00", CultureInfo.InvariantCulture)}");
             sb.AppendLine($"rotation = {d.Rot.ToString(CultureInfo.InvariantCulture)}");
