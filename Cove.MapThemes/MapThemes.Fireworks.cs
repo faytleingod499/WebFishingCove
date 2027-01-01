@@ -103,8 +103,8 @@ public partial class MapThemes
     private int NextId()
     {
         int top = decorations.Count == 0 ? 0 : decorations.Max(d => d.Id);
-        if (away.Count > 0)
-            top = Math.Max(top, away.Max(d => d.Id)); // the ones that are put away keep their numbers
+        foreach (GridShow g in grids.Values)
+            top = g.Saved.Count == 0 ? top : Math.Max(top, g.Saved.Max(d => d.Id)); // hidden layouts keep their numbers
         nextDecorationId = Math.Max(nextDecorationId, top) + 1;
         return nextDecorationId;
     }
@@ -249,6 +249,7 @@ public partial class MapThemes
             SendPlayerChatMessage(player, "Usage: !fwset <launcher id> <settings> (the Wolfpark HUD's launcher menu sends this)");
             return;
         }
+        bool inLayout;
         lock (gate)
         {
             Decoration? launcher = decorations.FirstOrDefault(d => d.IsLauncher && d.Id == id);
@@ -257,6 +258,7 @@ public partial class MapThemes
                 SendPlayerChatMessage(player, $"There is no launcher {id}.");
                 return;
             }
+            inLayout = launcher.Layout != "";
             string settings = CleanFireworkSettings(args[1].Trim());
             if (settings == launcher.Settings)
             {
@@ -269,6 +271,8 @@ public partial class MapThemes
             SendPlayerChatMessage(player, $"Launcher {id} saved.");
             Log($"Map Themes: {player.Username} set launcher {id} to {settings}.");
         }
+        if (inLayout)
+            TellLayouts(player);
     }
 
     // the Feed shop's "fireworks" item (on the network thread, like a command)

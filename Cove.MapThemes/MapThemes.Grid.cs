@@ -5,9 +5,10 @@ using Cove.Server.Actor;
 using Cove.Server.Plugins;
 
 /// <summary>
-/// Show layouts on a grid (the Wolfpark HUD's Show Manager). A layout has a center and a name; its launchers stand on a grid of
-/// spots 0.94 m apart (the width of a launcher, so neighbours touch), counted from the center: spot (0, 0) is the center itself.
+/// The grid of a firework layout (MapThemes.Layouts.cs). A layout has a center and a name; its launchers stand on a grid of spots
+/// 0.94 m apart (the width of a launcher, so neighbours touch), counted from the center: spot (0, 0) is the center itself.
 /// Nine spots (3 x 3) make one grid square. A launcher belongs to a layout by its Layout name; its place is the center plus the spot.
+/// (Launchers that were not placed on the grid can be anywhere between the spots, until "snap".)
 /// Commands (admin, hidden, sent by the HUD):
 ///     !fwgrid list
 ///     !fwgrid new &lt;name&gt; &lt;x&gt; &lt;y&gt; &lt;z&gt;           a new layout whose center is that point
@@ -15,39 +16,37 @@ using Cove.Server.Plugins;
 ///     !fwgrid move &lt;id&gt; &lt;gx&gt; &lt;gz&gt; [height y]
 /// (without a height: the center's height for add, the launcher's own for move)
 ///     !fwgrid remove &lt;id&gt;                      removes the launcher
-///     !fwgrid delete &lt;name&gt;                    the layout and its launchers
-///     !fwgrid away &lt;name&gt;                      takes the layout's launchers off the map; the layout keeps them
-///     !fwgrid back &lt;name&gt;                      puts them on the map again
-///     !fwgrid clear &lt;name&gt;                     removes the layout's launchers for good (also the ones put away), the layout stays
-///     !fwgrid pull &lt;name&gt; [saved layout]        moves every launcher that is in no layout onto the nearest free spots, or brings
-///                                            in the launchers of a saved layout (!fwlayout) that way; the others stay as they are
-/// The list goes to that player only as chat lines:   wpg:&lt;part&gt;:&lt;parts&gt;:&lt;name&gt;~&lt;cx*100&gt;~&lt;cy*100&gt;~&lt;cz*100&gt;~&lt;id&gt;.&lt;id&gt;...~&lt;put away&gt;;...
+///     !fwgrid pull &lt;name&gt;                      every launcher that is in no layout goes to the nearest free spot of this one
+///     !fwgrid snap &lt;name&gt;                      the layout's own launchers go to the nearest free spots
+/// The list goes to that player only as chat lines   wpg:&lt;part&gt;:&lt;parts&gt;:&lt;entry&gt;;&lt;entry&gt;...   with an entry per layout:
+///     shown    &lt;name&gt;~&lt;cx*100&gt;~&lt;cy*100&gt;~&lt;cz*100&gt;~&lt;id&gt;.&lt;id&gt;...~~&lt;saved launchers, -1 never saved&gt;~&lt;1 unsaved changes&gt;
+///     hidden   &lt;name&gt;~h~&lt;saved launchers&gt;
 /// (a long layout is split over several entries with the same name).
 /// </summary>
 public partial class MapThemes
 {
     private const float GridSpot = 0.94f;   // meters between spots
     private const int MaxGridSpot = 1000;   // spots either way from the center (940 m: the whole map with its ocean)
-    private const int MaxGrids = 20;
+    private const int MaxGrids = 30;
     private const float MaxGridRise = 60f;  // meters a launcher can be above or below the center
 
     private class GridShow
     {
         public string Name = "";
         public float Cx, Cy, Cz;
+        public bool Shown;                       // its launchers stand on the map
+        public bool EverSaved;
+        public List<Decoration> Saved = new();   // the launchers as they were last saved
     }
 
     private readonly Dictionary<string, GridShow> grids = new(StringComparer.OrdinalIgnoreCase);
-
-    // launchers that were put away: they belong to their layout, but don't stand on the map, don't fire and don't count
-    private readonly List<Decoration> away = new();
 
     private static bool In(Decoration d, string layout) => d.IsLauncher && string.Equals(d.Layout, layout, StringComparison.OrdinalIgnoreCase);
 
     private void InitGrid()
     {
         RegisterCommand("fwgrid", (player, args) => Safe(player, () => OnGrid(player, args)));
-        SetCommandDescription("fwgrid", "Used by the Wolfpark HUD's Show Manager: layouts on a grid (list, new, add, move, remove, delete, pull, away, back, clear)");
+        SetCommandDescription("fwgrid", "Used by the Wolfpark HUD's Show Manager: the launchers of a layout on its grid (list, new, add, move, remove, pull, snap)");
         SetCommandAccess("fwgrid", CommandAccess.Admin);
         try
         {
@@ -77,8 +76,8 @@ public partial class MapThemes
                         reply = $"There are already {MaxGrids} layouts: delete one first.";
                     else
                     {
-                        grids[name] = new GridShow { Name = name, Cx = x, Cy = y, Cz = z };
-                        SaveFile();
+                        grids[name] = new GridShow { Name = name, Cx = x, Cy = y, Cz = z, Shown = true };
+                        SaveLayouts();
                         reply = $"Created layout '{name}'.";
                         Log($"Map Themes: {player.Username} created the show layout '{name}' at {x:0.0} {y:0.0} {z:0.0}.");
                     }
@@ -89,6 +88,11 @@ public partial class MapThemes
                     if (args.Length < 4 || !grids.TryGetValue(CleanPresetName(args[1]), out GridShow? g))
                     {
                         reply = "Usage: !fwgrid add <layout> <gx> <gz> [rotation] [copy id]";
+                        break;
+                    }
+                    if (!g.Shown)
+                    {
+                        reply = $"Layout '{g.Name}' is hidden: show it first.";
                         break;
                     }
                     if (!Spot(args[2], out int gx) || !Spot(args[3], out int gz))
@@ -152,31 +156,22 @@ public partial class MapThemes
                         SaveFile();
                     break;
                 }
+                // from HUDs before 1.42.0
                 case "delete":
+                case "away":
+                case "back":
                 {
-                    string name = args.Length > 1 ? CleanPresetName(args[1]) : "";
-                    if (!grids.Remove(name))
-                        reply = $"There is no layout '{name}'.";
-                    else
-                    {
-                        int gone = decorations.RemoveAll(x => x.IsLauncher && string.Equals(x.Layout, name, StringComparison.OrdinalIgnoreCase));
-                        gone += away.RemoveAll(x => In(x, name));
-                        SaveFile();
-                        reply = $"Deleted layout '{name}' and its {gone} launcher(s).";
-                        Log($"Map Themes: {player.Username} deleted the show layout '{name}' ({gone} launchers).");
-                    }
+                    string does = action == "away" ? "hide" : action == "back" ? "show" : action;
+                    reply = LayoutAction(player, does, args.Length > 1 ? CleanPresetName(args[1]) : "", "save");
+                    SaveFile();
+                    SaveLayouts();
                     break;
                 }
+                case "pull":
+                case "snap":
+                    reply = Pull(player, args, action == "snap");
+                    break;
             }
-            if (action is "away" or "back" or "clear")
-            {
-                if (args.Length > 1 && grids.TryGetValue(CleanPresetName(args[1]), out GridShow? show))
-                    reply = action == "away" ? PutAway(player, show) : action == "back" ? BringBack(player, show) : ClearShow(player, show);
-                else
-                    reply = $"Usage: !fwgrid {action} <layout>";
-            }
-            if (action == "pull")
-                reply = Pull(player, args);
             if (action != "list")
                 Changed();
         }
@@ -192,119 +187,19 @@ public partial class MapThemes
         return Math.Max(g.Cy - MaxGridRise, Math.Min(g.Cy + MaxGridRise, y));
     }
 
-    private string PutAway(WFPlayer player, GridShow g)
-    {
-        var mine = decorations.Where(d => In(d, g.Name)).ToList();
-        if (mine.Count == 0)
-            return $"Layout '{g.Name}' has no launchers on the map.";
-        decorations.RemoveAll(d => In(d, g.Name));
-        away.AddRange(mine);
-        SaveFile();
-        Log($"Map Themes: {player.Username} put away the {mine.Count} launcher(s) of the show layout '{g.Name}'.");
-        return $"Put away {mine.Count} launcher(s) of '{g.Name}'. The layout keeps them.";
-    }
-
-    private string BringBack(WFPlayer player, GridShow g)
-    {
-        var mine = away.Where(d => In(d, g.Name)).ToList();
-        if (mine.Count == 0)
-            return $"Layout '{g.Name}' has no launchers put away.";
-        int done = 0, taken = 0, full = 0;
-        foreach (Decoration d in mine)
-        {
-            if (decorations.Count(x => x.IsLauncher) >= MaxLaunchers)
-            {
-                full++;
-                continue;
-            }
-            // a launcher was placed there meanwhile
-            if (SpotTaken(g, (int)Math.Round((d.X - g.Cx) / GridSpot), (int)Math.Round((d.Z - g.Cz) / GridSpot), 0))
-            {
-                taken++;
-                continue;
-            }
-            away.Remove(d);
-            decorations.Add(d);
-            done++;
-        }
-        if (done > 0)
-            SaveFile();
-        Log($"Map Themes: {player.Username} brought back {done} launcher(s) of the show layout '{g.Name}'.");
-        string reply = $"Brought back {done} launcher(s) of '{g.Name}'.";
-        if (taken > 0)
-            reply += $" {taken} stayed away: another launcher is on their spot.";
-        if (full > 0)
-            reply += $" {full} stayed away: the map holds {MaxLaunchers}.";
-        return reply;
-    }
-
-    private string ClearShow(WFPlayer player, GridShow g)
-    {
-        int gone = decorations.RemoveAll(d => In(d, g.Name)) + away.RemoveAll(d => In(d, g.Name));
-        if (gone == 0)
-            return $"Layout '{g.Name}' has no launchers.";
-        SaveFile();
-        Log($"Map Themes: {player.Username} removed the {gone} launcher(s) of the show layout '{g.Name}'.");
-        return $"Removed {gone} launcher(s) from '{g.Name}'. The layout itself is still there.";
-    }
-
-    private string Pull(WFPlayer player, string[] args)
+    private string Pull(WFPlayer player, string[] args, bool own)
     {
         if (args.Length < 2 || !grids.TryGetValue(CleanPresetName(args[1]), out GridShow? g))
-            return "Usage: !fwgrid pull <layout> [saved layout]";
-        var loose = decorations.Where(d => d.IsLauncher && d.Layout == "").ToList();
-        var moving = new List<Decoration>();
-        int there = 0, full = 0;
-        string from = args.Length > 2 ? CleanPresetName(args[2]) : "";
-        if (from == "")
-            moving = loose;
-        else
-        {
-            if (!layouts.TryGetValue(from, out var saved))
-                return $"There is no saved layout '{from}'.";
-            // launchers the map already has are not doubled: a loose one on the same place is taken itself, and one that an
-            // earlier pull put on this grid close by (with the same settings) stays
-            var mine = decorations.Where(d => d.IsLauncher && string.Equals(d.Layout, g.Name, StringComparison.OrdinalIgnoreCase)).ToList();
-            foreach (Decoration s in saved)
-            {
-                Decoration? same = loose.FirstOrDefault(d => Flat(d, s) < 0.15);
-                if (same != null)
-                {
-                    loose.Remove(same);
-                    same.Settings = s.Settings;
-                    moving.Add(same);
-                    continue;
-                }
-                same = mine.Where(d => d.Settings == s.Settings && Flat(d, s) < 1.5).OrderBy(d => Flat(d, s)).FirstOrDefault();
-                if (same != null)
-                {
-                    mine.Remove(same);
-                    there++;
-                    continue;
-                }
-                if (decorations.Count(d => d.IsLauncher) >= MaxLaunchers)
-                {
-                    full++;
-                    continue;
-                }
-                var copy = new Decoration { Theme = LauncherTheme, Kind = LauncherKind, Id = NextId(), X = s.X, Y = s.Y, Z = s.Z, Rot = s.Rot, Size = s.Size, Settings = s.Settings,
-                    OnGround = s.Layout == "" || s.OnGround };
-                decorations.Add(copy);
-                moving.Add(copy);
-                if (s.Layout == "")
-                    continue;
-                copy.Layout = "?"; // came from a grid: it keeps its height (see below)
-            }
-        }
+            return "Usage: !fwgrid pull <layout> or !fwgrid snap <layout>";
+        if (!g.Shown)
+            return $"Layout '{g.Name}' is hidden: show it first.";
+        var moving = own ? OnMap(g.Name).ToList() : Loose();
         if (moving.Count == 0)
-            return there > 0 ? $"All {there} launcher(s) of '{from}' are on the grid already." : "There are no launchers to pull onto the grid.";
+            return own ? $"Layout '{g.Name}' has no launchers." : "Every launcher on the map is in a layout already.";
 
         var taken = new HashSet<(int, int)>();
-        foreach (Decoration d in decorations)
-        {
-            if (d.IsLauncher && string.Equals(d.Layout, g.Name, StringComparison.OrdinalIgnoreCase))
-                taken.Add(((int)Math.Round((d.X - g.Cx) / GridSpot), (int)Math.Round((d.Z - g.Cz) / GridSpot)));
-        }
+        foreach (Decoration d in own ? new List<Decoration>() : OnMap(g.Name).ToList())
+            taken.Add(((int)Math.Round((d.X - g.Cx) / GridSpot), (int)Math.Round((d.Z - g.Cz) / GridSpot)));
         int done = 0, far = 0;
         // the ones nearest to the middle of a spot choose first
         foreach (Decoration d in moving.OrderBy(d => OffSpot(d.X - g.Cx) + OffSpot(d.Z - g.Cz)).ToList())
@@ -326,13 +221,11 @@ public partial class MapThemes
             if (best == null)
             {
                 far++;
-                if (d.Layout == "?")
-                    d.Layout = "";
-                d.OnGround = false;
                 continue;
             }
             taken.Add(best.Value);
-            d.OnGround = d.Layout != "?" || d.OnGround; // loose launchers stand on the ground, and stay there
+            if (!own)
+                d.OnGround = true; // loose launchers stand on the ground, and stay there
             d.Layout = g.Name;
             d.X = g.Cx + best.Value.Item1 * GridSpot;
             d.Z = g.Cz + best.Value.Item2 * GridSpot;
@@ -341,14 +234,10 @@ public partial class MapThemes
             done++;
         }
         SaveFile();
-        Log($"Map Themes: {player.Username} pulled {done} launcher(s) onto the show layout '{g.Name}'{(from == "" ? "" : $" from the saved layout '{from}'")}.");
-        string reply = $"Pulled {done} launcher(s) onto '{g.Name}'.";
-        if (there > 0)
-            reply += $" {there} were on it already.";
+        Log($"Map Themes: {player.Username} {(own ? "snapped" : "added")} {done} launcher(s) to the grid of the layout '{g.Name}'.");
+        string reply = own ? $"Snapped {done} launcher(s) of '{g.Name}' to the grid." : $"Added {done} launcher(s) to '{g.Name}'.";
         if (far > 0)
-            reply += $" {far} are too far from its center and stayed loose.";
-        if (full > 0)
-            reply += $" {full} did not fit: the map holds {MaxLaunchers}.";
+            reply += $" {far} are too far from its center and stayed where they are.";
         return reply;
     }
 
@@ -372,24 +261,33 @@ public partial class MapThemes
     private void SendGridList(WFPlayer player)
     {
         var entries = new List<string>();
+        bool old;
         lock (gate)
         {
+            old = !protocols.TryGetValue(player.SteamId.m_SteamID, out int proto) || proto < 8;
             foreach (GridShow g in grids.Values.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
             {
+                if (!g.Shown)
+                {
+                    entries.Add($"{g.Name}~h~{g.Saved.Count}");
+                    continue;
+                }
                 string head = $"{g.Name}~{(int)Math.Round(g.Cx * 100)}~{(int)Math.Round(g.Cy * 100)}~{(int)Math.Round(g.Cz * 100)}~";
-                var ids = decorations.Where(d => d.IsLauncher && string.Equals(d.Layout, g.Name, StringComparison.OrdinalIgnoreCase)).Select(d => d.Id).ToList();
-                string tail = "~" + away.Count(d => In(d, g.Name));
+                string tail = $"~~{(g.EverSaved ? g.Saved.Count : -1)}~{(Unsaved(g) ? 1 : 0)}";
+                var ids = OnMap(g.Name).Select(d => d.Id).ToList();
                 if (ids.Count == 0)
                     entries.Add(head + tail);
                 for (int i = 0; i < ids.Count; i += 40)
                     entries.Add(head + string.Join(".", ids.Skip(i).Take(40)) + tail);
             }
         }
+        if (old)
+            SendOldLayoutList(player);
         var parts = new List<string>();
         var current = new StringBuilder();
         foreach (string e in entries)
         {
-            if (current.Length > 0 && current.Length + e.Length + 1 > 380)
+            if (current.Length > 0 && current.Length + e.Length + 1 > 420)
             {
                 parts.Add(current.ToString());
                 current.Clear();

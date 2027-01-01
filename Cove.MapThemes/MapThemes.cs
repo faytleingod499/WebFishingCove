@@ -745,6 +745,7 @@ public partial class MapThemes : CovePlugin
             Changed();
             SendPlayerChatMessage(player, $"Removed a {KindNames[best.Kind]} ({bestDist:0.0} m away).");
         }
+        TellLayouts(player);
     }
 
     private void OnUndo(WFPlayer player)
@@ -762,6 +763,7 @@ public partial class MapThemes : CovePlugin
             Changed();
             SendPlayerChatMessage(player, $"Removed the last {KindNames[last.Kind]}.");
         }
+        TellLayouts(player);
     }
 
     private void OnList(WFPlayer player)
@@ -811,11 +813,15 @@ public partial class MapThemes : CovePlugin
             lock (gate)
             {
                 int gone = decorations.RemoveAll(d => d.IsLauncher);
+                foreach (GridShow g in grids.Values)
+                    g.Shown = false;
                 SaveFile();
+                SaveLayouts();
                 Changed();
-                SendPlayerChatMessage(player, $"Removed {gone} fireworks launcher(s).");
+                SendPlayerChatMessage(player, $"Removed {gone} fireworks launcher(s) from the map. {grids.Count} layout(s) are hidden and keep their last save.");
                 Log($"Map Themes: {player.Username} removed {gone} fireworks launcher(s).");
             }
+            TellLayouts(player);
             return;
         }
         if (args.Length == 0 || args[0].Trim().ToLowerInvariant() != "all")
@@ -927,7 +933,7 @@ public partial class MapThemes : CovePlugin
     {
         var list = new List<Decoration>();
         var loadedAway = new List<Decoration>();
-        var loadedGrids = new Dictionary<string, GridShow>(StringComparer.OrdinalIgnoreCase);
+        var loadedGrids = new Dictionary<string, GridShow>(StringComparer.OrdinalIgnoreCase); // only in files from before HUD 1.42.0
         string setting = "auto";
         var loaded = NewConfigs();
         string? legacyXmas = null, legacyWinter = null;
@@ -942,7 +948,7 @@ public partial class MapThemes : CovePlugin
             if (gridName != null && gk != null && gk.TryGetValue("center", out string? ct))
             {
                 string[] c = ct.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
-                if (c.Length == 3 && TryFloat(c[0], out float cx) && TryFloat(c[1], out float cy) && TryFloat(c[2], out float cz) && loadedGrids.Count < MaxGrids)
+                if (c.Length == 3 && TryFloat(c[0], out float cx) && TryFloat(c[1], out float cy) && TryFloat(c[2], out float cz))
                     loadedGrids[gridName] = new GridShow { Name = gridName, Cx = cx, Cy = cy, Cz = cz };
             }
             gridName = null;
@@ -1103,11 +1109,13 @@ public partial class MapThemes : CovePlugin
         }
         decorations.Clear();
         decorations.AddRange(list);
-        away.Clear();
-        away.AddRange(loadedAway);
-        grids.Clear();
+        legacyAway.Clear();
+        legacyAway.AddRange(loadedAway);
+        legacyGrids.Clear();
         foreach (var pair in loadedGrids)
-            grids[pair.Key] = pair.Value;
+            legacyGrids[pair.Key] = pair.Value;
+        if (layoutsReady)
+            Reconcile(); // the layouts themselves are in fireworklayouts.txt
         themeSetting = setting;
         configs = loaded;
         shownTheme = PickTheme(DateTime.Now);
@@ -1165,15 +1173,7 @@ public partial class MapThemes : CovePlugin
                 sb.AppendLine(deco(d));
         }
         sb.AppendLine();
-        foreach (GridShow g in grids.Values.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
-        {
-            sb.AppendLine();
-            sb.AppendLine("# ----------------------------------------");
-            sb.AppendLine($"[show {g.Name}]");
-            sb.AppendLine("# the middle of the grid; launchers of this show stand on its grid squares");
-            sb.AppendLine($"center = {g.Cx.ToString("0.00", CultureInfo.InvariantCulture)} {g.Cy.ToString("0.00", CultureInfo.InvariantCulture)} {g.Cz.ToString("0.00", CultureInfo.InvariantCulture)}");
-        }
-        foreach (Decoration d in decorations.Where(x => x.Theme == LauncherTheme).Concat(away))
+        foreach (Decoration d in decorations.Where(x => x.Theme == LauncherTheme))
         {
             sb.AppendLine();
             sb.AppendLine("# ----------------------------------------");
@@ -1183,8 +1183,6 @@ public partial class MapThemes : CovePlugin
                 sb.AppendLine($"layout = {d.Layout}");
                 if (d.OnGround)
                     sb.AppendLine("on_ground = yes");
-                if (away.Contains(d))
-                    sb.AppendLine("put_away = yes");
             }
             sb.AppendLine($"position = {d.X.ToString("0.00", CultureInfo.InvariantCulture)} {d.Y.ToString("0.00", CultureInfo.InvariantCulture)} {d.Z.ToString("0.00", CultureInfo.InvariantCulture)}");
             sb.AppendLine($"rotation = {d.Rot.ToString(CultureInfo.InvariantCulture)}");
