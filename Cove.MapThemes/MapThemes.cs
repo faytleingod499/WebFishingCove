@@ -978,7 +978,7 @@ public partial class MapThemes : CovePlugin
                     flushGrid();
                     if (head.StartsWith("show ") || head.StartsWith("show:"))
                     {
-                        gridName = CleanPresetName(head.Substring(5));
+                        gridName = CleanPresetName(line.Substring(1, line.Length - 2).Trim().Substring(5)); // with its capitals
                         gk = new Dictionary<string, string>();
                         section = "";
                         continue;
